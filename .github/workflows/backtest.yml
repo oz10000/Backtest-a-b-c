@@ -51,13 +51,25 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # ─── FIX: sanitizar la key del cache (sin comas ni otros chars inválidos) ───
+      - name: Compute cache key
+        id: cachekey
+        run: |
+          SYMS_SAFE=$(echo "$BACKTEST_SYMBOLS" | tr ',' '-')
+          TF_SAFE=$(echo "$BACKTEST_TIMEFRAMES" | tr ',' '-')
+          SAFE_KEY="candles-${SYMS_SAFE}-d${BACKTEST_DAYS}-tf${TF_SAFE}"
+          # Truncar por seguridad (límite de 512 chars en actions/cache)
+          SAFE_KEY="${SAFE_KEY:0:120}"
+          echo "key=${SAFE_KEY}" >> $GITHUB_OUTPUT
+          echo "Cache key will be: ${SAFE_KEY}"
+
       - name: Cache velas
         uses: actions/cache@v4
         with:
           path: cache
-          key: candles-${{ env.BACKTEST_SYMBOLS }}-${{ env.BACKTEST_DAYS }}-${{ github.run_id }}
+          key: ${{ steps.cachekey.outputs.key }}-${{ github.run_id }}
           restore-keys: |
-            candles-${{ env.BACKTEST_SYMBOLS }}-${{ env.BACKTEST_DAYS }}-
+            ${{ steps.cachekey.outputs.key }}-
             candles-
 
       - name: Run backtest
