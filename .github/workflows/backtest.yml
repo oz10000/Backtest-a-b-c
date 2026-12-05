@@ -1,0 +1,76 @@
+name: Backtest A/B/C/D — All Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: "Símbolos (coma, vacío=todos)"
+        default: "BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC"
+      days:
+        description: "Días de velas 1m"
+        default: "7"
+      timeframes:
+        description: "Timeframes (coma)"
+        default: "1m,5m,15m"
+      profile:
+        description: "Perfil B: DEBUG/LIGHT/ULTRA"
+        default: "LIGHT"
+      test_mode:
+        description: "Smoke test (1 símbolo, 1 día)"
+        default: "0"
+  push:
+    branches: [main]
+    paths:
+      - "backtest_runner.py"
+      - ".github/workflows/backtest.yml"
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BACKTEST_SYMBOLS:    ${{ github.event.inputs.symbols    || 'BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC' }}
+      BACKTEST_DAYS:       ${{ github.event.inputs.days       || '7' }}
+      BACKTEST_TIMEFRAMES: ${{ github.event.inputs.timeframes || '1m,5m,15m' }}
+      BACKTEST_PROFILE:    ${{ github.event.inputs.profile    || 'LIGHT' }}
+      BACKTEST_FORCE_DL:   "0"
+      BACKTEST_TEST:       ${{ github.event.inputs.test_mode  || '0' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Cache velas
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: candles-${{ env.BACKTEST_SYMBOLS }}-${{ env.BACKTEST_DAYS }}-${{ github.run_id }}
+          restore-keys: |
+            candles-${{ env.BACKTEST_SYMBOLS }}-${{ env.BACKTEST_DAYS }}-
+            candles-
+
+      - name: Run backtest
+        run: python backtest_runner.py
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-reports
+          path: |
+            Backtest_Estrategia_*.md
+            Comparativa_Final.md
+            trades_*.csv
+            equity_*.csv
+          retention-days: 30
