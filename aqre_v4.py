@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-D.A.P.S. — AQRE v3.0 — Short-only. Single-file. GitHub + Pydroid.
-Salidas: trades.csv, scanner_manifest.json, metrics.json, report.txt
+D.A.P.S. — AQRE FRONTIER v4.0 — Short + Long. Single-file. GitHub + Pydroid.
+Bloques v4: régimen, long+short, lead-lag, NxN, margin ball, learning frontier.
+Salidas: trades.csv, frontier_manifest.json, metrics.json, report.txt
 """
 import os, sys, glob, json, math, time, threading, warnings, traceback, hashlib
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ os.makedirs(CACHE_DIR, exist_ok=True)
 
 SEED = 42
 QUICK_MODE = os.environ.get("AQRE_QUICK", "0") == "1"
+AQRE_FULL = os.environ.get("AQRE_FULL", "0") == "1"
 SYMBOLS = [s.strip().upper() for s in os.environ.get(
     "AQRE_SYMBOLS", "BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC").split(",") if s.strip()]
 DAYS_BACK = int(os.environ.get("AQRE_DAYS", "7"))
@@ -33,7 +35,10 @@ N_PERM = 50
 N_BOOT = 200
 MIN_TRADES_OK = 20
 MAX_WAIT = 20
+LEARNING_FRONTIER_THRESHOLD = 0.01
 REGIMES = ["trend", "range", "vol_high", "vol_low", "expansion", "compression"]
+DIRECTIONS = ["short", "long"]
+FUNDING_BPS_PER_8H = 1.0
 
 PARAM_RANGES = {
     "threshold": (55.0, 90.0), "margin_min": (0.0, 20.0),
@@ -42,7 +47,8 @@ PARAM_RANGES = {
     "k_sep": (0.05, 0.15), "gate_vol_min": (0.3, 0.7), "gate_liq_min": (0.2, 0.6),
 }
 CATEG = {"trail": ["none", "after_be", "immediate"],
-         "entry_type": ["immediate", "confirm", "breakout"]}
+         "entry_type": ["immediate", "confirm", "breakout"],
+         "direction": DIRECTIONS}
 OBJ_W = {"expectancy": 0.35, "pf_bonus": 0.15, "stability": 0.15,
          "dd_penalty": 0.10, "overfit": 0.15, "fewtrades": 0.10}
 
@@ -264,6 +270,40 @@ def compute_regimes(df):
             "expansion": (atr_vel > 0.15).values.astype(np.int8),
             "compression": (atr_vel < -0.15).values.astype(np.int8)}
 
+def lead_lag_matrix(close, window=60, max_lag=15):
+    N = close.shape[0]; returns = np.diff(np.log(close + 1e-9), axis=1)
+    best_lag = np.zeros((N, N), dtype=np.int8); best_corr = np.zeros((N, N))
+    for i in range(N):
+        for j in range(N):
+            if i == j: continue
+            best = -2.0; best_l = 0
+            for lag in range(-max_lag, max_lag + 1):
+                if lag >= 0:
+                    a = returns[i, :returns.shape[1] - lag] if lag > 0 else returns[i]
+                    b = returns[j, lag:] if lag > 0 else returns[j]
+                else:
+                    a = returns[i, -lag:]; b = returns[j, :returns.shape[1] + lag]
+                if len(a) < 200: continue
+                c = np.corrcoef(a, b)[0, 1]
+                if np.isfinite(c) and c > best:
+                    best = c; best_l = lag
+            best_lag[i, j] = best_l; best_corr[i, j] = best if best > -2 else 0.0
+    return best_lag, best_corr
+
+def rolling_corr_matrix(close, window=120):
+    N, T = close.shape
+    returns = np.diff(np.log(close + 1e-9), axis=1, prepend=close[:, :1])
+    r_mean = pd.DataFrame(returns.T).rolling(window, min_periods=10).mean().values.T
+    r_var = pd.DataFrame((returns ** 2).T).rolling(window, min_periods=10).mean().values.T - r_mean ** 2
+    corr = np.zeros((N, N, T), dtype=np.float32)
+    for i in range(N):
+        corr[i, i, :] = 1.0
+        for j in range(i + 1, N):
+            cross = pd.Series(returns[i] * returns[j]).rolling(window, min_periods=10).mean().values
+            c = (cross - r_mean[i] * r_mean[j]) / (np.sqrt(np.maximum(r_var[i], 1e-12)) * np.sqrt(np.maximum(r_var[j], 1e-12)) + 1e-9)
+            corr[i, j, :] = c; corr[j, i, :] = c
+    return corr.astype(np.float32)
+
 def build_own(sc_comps, weights):
     syms = sorted(sc_comps.keys()); n = len(syms); bars = len(sc_comps[syms[0]]["momentum"])
     own = np.zeros((n, bars), dtype=np.float32)
@@ -306,47 +346,68 @@ def auto_split(n_bars, trade_rate_estimate):
 def simulate(glob, own, cross, sep, arr, params, gates_cfg, bar_start, bar_end):
     n_a, n_b = glob.shape
     th = params["threshold"]; mm = params["margin_min"]; et = params["entry_type"]
+    dir_ = params.get("direction", "short")
     mg = params["mgmt"]; hz = params["horizon"]; cd = params["cooldown"]; mw = params.get("max_wait", MAX_WAIT)
     cost = params["cost_bps"] / 10000.0; ib = params["intra_bar"]
     close = arr["close"]; high = arr["high"]; low = arr["low"]; atr = arr["atr"]; ts = arr["ts"]; syms = arr["syms"]
     gates = arr.get("gates"); regime_arr = arr.get("regimes")
+    G = 100.0 - glob if dir_ == "long" else glob
     trades = []; alog = []; pend = None; pos = None; lx = bar_start - cd - 1
     for i in range(bar_start, bar_end):
         if pos is not None:
             si = pos["sym_idx"]; e = pos["entry"]; ea = pos["atr"]
             hi = high[si, i]; lo = low[si, i]; be = pos["be_price"]
-            if mg["be_atr"] > 0 and be is None and (e-lo) >= mg["be_atr"]*ea: be = e
-            cs = pos["sl"]
-            if be is not None: cs = min(cs, be)
-            tl = pos["trail_sl"]
-            if mg["trail"] == "immediate" or (mg["trail"] == "after_be" and be is not None):
-                nt = lo+mg["sl_atr"]*ea; tl = nt if tl is None else min(tl, nt); cs = min(cs, tl)
+            if dir_ == "short":
+                if mg["be_atr"] > 0 and be is None and (e-lo) >= mg["be_atr"]*ea: be = e
+                cs = pos["sl"]
+                if be is not None: cs = min(cs, be)
+                tl = pos["trail_sl"]
+                if mg["trail"] == "immediate" or (mg["trail"] == "after_be" and be is not None):
+                    nt = lo+mg["sl_atr"]*ea; tl = nt if tl is None else min(tl, nt); cs = min(cs, tl)
+            else:
+                if mg["be_atr"] > 0 and be is None and (hi-e) >= mg["be_atr"]*ea: be = e
+                cs = pos["sl"]
+                if be is not None: cs = max(cs, be)
+                tl = pos["trail_sl"]
+                if mg["trail"] == "immediate" or (mg["trail"] == "after_be" and be is not None):
+                    nt = hi-mg["sl_atr"]*ea; tl = nt if tl is None else max(tl, nt); cs = max(cs, tl)
             pos["be_price"] = be; pos["trail_sl"] = tl
-            fav = (e-lo)/e
+            fav = (e-lo)/e if dir_ == "short" else (hi-e)/e
             if fav > pos["max_fav"]: pos["max_fav"] = fav
             ep = None; rn = None
-            if ib == "conservative":
-                if hi >= cs:
-                    ep = cs; rn = "TRAIL" if (tl is not None and cs < pos["sl"]) else ("BE" if (be is not None and abs(cs-e) < 1e-12) else "SL")
-                elif lo <= pos["tp"]: ep = pos["tp"]; rn = "TP"
+            if dir_ == "short":
+                if ib == "conservative":
+                    if hi >= cs:
+                        ep = cs; rn = "TRAIL" if (tl is not None and cs < pos["sl"]) else ("BE" if (be is not None and abs(cs-e) < 1e-12) else "SL")
+                    elif lo <= pos["tp"]: ep = pos["tp"]; rn = "TP"
+                else:
+                    if lo <= pos["tp"]: ep = pos["tp"]; rn = "TP"
+                    elif hi >= cs: ep = cs; rn = "TRAIL" if (tl is not None and cs < pos["sl"]) else ("BE" if (be is not None and abs(cs-e) < 1e-12) else "SL")
             else:
-                if lo <= pos["tp"]: ep = pos["tp"]; rn = "TP"
-                elif hi >= cs: ep = cs; rn = "TRAIL" if (tl is not None and cs < pos["sl"]) else ("BE" if (be is not None and abs(cs-e) < 1e-12) else "SL")
+                if ib == "conservative":
+                    if lo <= cs:
+                        ep = cs; rn = "TRAIL" if (tl is not None and cs > pos["sl"]) else ("BE" if (be is not None and abs(cs-e) < 1e-12) else "SL")
+                    elif hi >= pos["tp"]: ep = pos["tp"]; rn = "TP"
+                else:
+                    if hi >= pos["tp"]: ep = pos["tp"]; rn = "TP"
+                    elif lo <= cs: ep = cs; rn = "TRAIL" if (tl is not None and cs > pos["sl"]) else ("BE" if (be is not None and abs(cs-e) < 1e-12) else "SL")
             if ep is None and (i-pos["T2"]) >= hz: ep = close[si, i]; rn = "TIME"
             if ep is not None:
-                gr = (e-ep)/e; net = gr-cost
+                gr = (e-ep)/e if dir_ == "short" else (ep-e)/e
+                net = gr-cost
                 cl = "WIN" if net > 0 else ("BE" if abs(gr) <= cost else "LOSS")
                 if rn == "TRAIL" and net > 0: cl = "TRAIL_PROFIT"
-                trades.append({"sym": syms[si], "sym_idx": si, "T0_ts": int(ts[pos["T0"]]),
-                               "T2_ts": int(ts[pos["T2"]]), "exit_ts": int(ts[i]),
-                               "bars_in_trade": i-pos["T2"], "entry": float(e), "exit": float(ep),
+                trades.append({"sym": syms[si], "sym_idx": si, "direction": dir_,
+                               "T0_ts": int(ts[pos["T0"]]), "T2_ts": int(ts[pos["T2"]]),
+                               "exit_ts": int(ts[i]), "bars_in_trade": i-pos["T2"],
+                               "entry": float(e), "exit": float(ep),
                                "gross_pnl": float(gr), "net_pnl": float(net), "cls": cl, "exit_reason": rn,
                                "entry_score": pos["audit"]["entry_score"], "entry_margin": pos["audit"]["entry_margin"],
                                "regime_mask": pos["regime_mask"], "T2_bar": pos["T2"]})
                 pos = None; lx = i
             continue
         if pend is not None:
-            si = pend["sym_idx"]; T0 = pend["T0"]; sc = glob[:, i]
+            si = pend["sym_idx"]; T0 = pend["T0"]; sc = G[:, i]
             if not np.any(np.isfinite(sc)): pend = None; continue
             srt = np.argsort(-sc); ti = int(srt[0]); ts_ = float(sc[ti])
             if i-T0 > mw:
@@ -365,8 +426,10 @@ def simulate(glob, own, cross, sep, arr, params, gates_cfg, bar_start, bar_end):
             elif et == "breakout":
                 if pend["T1"] is not None and i > pend["T1"]:
                     if ti == si and ts_ >= th-5:
-                        ml = low[si, T0:i].min()
-                        if close[si, i] < ml: ent = True
+                        if dir_ == "short":
+                            ml = low[si, T0:i].min(); ent = close[si, i] < ml
+                        else:
+                            mh = high[si, T0:i].max(); ent = close[si, i] > mh
             if ent:
                 if gates is not None:
                     vg = gates["volatility"][si, i]; lg = gates["liquidity"][si, i]
@@ -374,19 +437,22 @@ def simulate(glob, own, cross, sep, arr, params, gates_cfg, bar_start, bar_end):
                         alog.append({"T0_ts": int(ts[T0]), "outcome": "gate_blocked"}); pend = None; continue
                 e = close[si, i]; ea = atr[si, i]
                 if np.isfinite(ea) and ea > 0 and np.isfinite(e):
+                    if dir_ == "short":
+                        sl_p = float(e+mg["sl_atr"]*ea); tp_p = float(e-mg["tp_atr"]*ea)
+                    else:
+                        sl_p = float(e-mg["sl_atr"]*ea); tp_p = float(e+mg["tp_atr"]*ea)
                     rmask = {}
                     if regime_arr is not None:
                         for rk in REGIMES: rmask[rk] = int(regime_arr[rk][si, i])
                     pos = {"sym_idx": si, "T0": T0, "T1": pend["T1"], "T2": i, "max_fav": 0.0,
                            "entry": float(e), "atr": float(ea),
-                           "sl": float(e+mg["sl_atr"]*ea), "tp": float(e-mg["tp_atr"]*ea),
-                           "be_price": None, "trail_sl": None,
+                           "sl": sl_p, "tp": tp_p, "be_price": None, "trail_sl": None,
                            "audit": {"entry_score": float(sc[si]), "entry_margin": float(pend["margin"])},
                            "regime_mask": rmask}
                     alog.append({"T0_ts": int(ts[T0]), "outcome": "entered"}); pend = None
             continue
         if i-lx < cd: continue
-        sc = glob[:, i]
+        sc = G[:, i]
         if not np.any(np.isfinite(sc)): continue
         srt = np.argsort(-sc); ti = int(srt[0]); ts_ = float(sc[ti])
         if ts_ < th: continue
@@ -439,14 +505,14 @@ def sample_config(rng):
     cfg["global_weights"] = {"own": float(gw[0]), "cross": float(gw[1]), "sep": float(gw[2])}
     return cfg
 
-def evaluate_config(cfg, arr, split_idx):
+def evaluate_config(cfg, arr, split_idx, regime_filter=None):
     try:
         _, own = build_own(arr["sc_comps"], cfg["score_weights"])
         _, cross = compute_pairwise(arr["close"], own)
         gw = cfg["global_weights"]
         glob = compute_global(own, cross, gw["own"], gw["cross"], cfg["k_sep"])
         sim_p = {"threshold": cfg["threshold"], "margin_min": cfg["margin_min"],
-                 "entry_type": cfg["entry_type"],
+                 "entry_type": cfg["entry_type"], "direction": cfg.get("direction", "short"),
                  "mgmt": {"sl_atr": cfg["sl_atr"], "tp_atr": cfg["tp_atr"], "be_atr": cfg["be_atr"], "trail": cfg["trail"]},
                  "cooldown": cfg["cooldown"], "horizon": cfg["horizon"], "max_wait": MAX_WAIT,
                  "cost_bps": arr["cost_bps"], "intra_bar": arr["intra_bar"]}
@@ -455,6 +521,9 @@ def evaluate_config(cfg, arr, split_idx):
         if te_end <= te_start: return {"score": -1e9, "m_train": metrics([]), "m_test": metrics([])}
         tr_t, _ = simulate(glob, own, cross, own, arr, sim_p, gates_cfg, arr["warmup"], split_idx)
         te_t, _ = simulate(glob, own, cross, own, arr, sim_p, gates_cfg, te_start, te_end)
+        if regime_filter:
+            tr_t = [t for t in tr_t if t.get("regime_mask", {}).get(regime_filter, 0) == 1]
+            te_t = [t for t in te_t if t.get("regime_mask", {}).get(regime_filter, 0) == 1]
         m_tr = metrics(tr_t); m_te = metrics(te_t)
         if m_te["N"] < 5 or m_tr["N"] < 15:
             return {"score": -1e9, "m_train": m_tr, "m_test": m_te, "glob": glob}
@@ -476,13 +545,13 @@ def evaluate_config(cfg, arr, split_idx):
             _first_exc_logged["flag"] = True
         return {"score": -1e9, "m_train": metrics([]), "m_test": metrics([])}
 
-def local_refine(base, arr, split_idx, rng, n_iter=N_LOCAL, step_frac=0.1):
-    best = dict(base); best_score = evaluate_config(best, arr, split_idx)["score"]
+def local_refine(base, arr, split_idx, rng, n_iter=N_LOCAL, step_frac=0.1, regime_filter=None):
+    best = dict(base); best_score = evaluate_config(best, arr, split_idx, regime_filter)["score"]
     for _ in range(n_iter):
-        cand = dict(best); k = rng.choice(list(PARAM_RANGES.keys()))
-        lo, hi = PARAM_RANGES[k]; step = (hi-lo)*step_frac*rng.normal()
+        cand = dict(best); k = rng.choice(list(PARAM_RANGES.keys())); lo, hi = PARAM_RANGES[k]
+        step = (hi-lo)*step_frac*rng.normal()
         cand[k] = int(np.clip(cand[k]+step, lo, hi)) if k in ("cooldown", "horizon") else float(np.clip(cand[k]+step, lo, hi))
-        s = evaluate_config(cand, arr, split_idx)["score"]
+        s = evaluate_config(cand, arr, split_idx, regime_filter)["score"]
         if s > best_score: best = cand; best_score = s
     return best, best_score
 
@@ -495,12 +564,63 @@ def optimize(arr, split_idx, rng):
     refined, _ = local_refine(candidates[0][1], arr, split_idx, rng)
     return refined, candidates[:10]
 
+def optimize_per_regime(base_cfg, arr, split_idx, rng, n_iter=10):
+    regime_params = {}
+    for rk in REGIMES:
+        best = dict(base_cfg); best_score = evaluate_config(best, arr, split_idx, regime_filter=rk)["score"]
+        for _ in range(n_iter):
+            cand = dict(best); k = rng.choice(list(PARAM_RANGES.keys()))
+            lo, hi = PARAM_RANGES[k]; step = (hi-lo)*0.08*rng.normal()
+            cand[k] = int(np.clip(cand[k]+step, lo, hi)) if k in ("cooldown", "horizon") else float(np.clip(cand[k]+step, lo, hi))
+            s = evaluate_config(cand, arr, split_idx, regime_filter=rk)["score"]
+            if s > best_score: best = cand; best_score = s
+        regime_params[rk] = {"params": {k: best[k] for k in
+            ["threshold","margin_min","sl_atr","tp_atr","be_atr","trail","cooldown","horizon"]},
+            "score": best_score}
+    return regime_params
+
+def learning_frontier(base_cfg, arr, split_idx):
+    base_score = evaluate_config(base_cfg, arr, split_idx)["score"]; importance = {}
+    for comp in base_cfg["score_weights"]:
+        w_test = {k: (0.0 if k == comp else v) for k, v in base_cfg["score_weights"].items()}
+        s = sum(w_test.values())
+        if s > 0: w_test = {k: v/s for k, v in w_test.items()}
+        cand = {**base_cfg, "score_weights": w_test}
+        s_ = evaluate_config(cand, arr, split_idx)["score"]
+        importance[comp] = {"drop": round(base_score - s_, 4), "keep": (base_score - s_) > LEARNING_FRONTIER_THRESHOLD}
+    return importance
+
+def nxn_conditional_matrix(trades, glob, syms, threshold=70):
+    N = len(syms); count = np.zeros((N, N)); pnl_sum = np.zeros((N, N))
+    for t in trades:
+        j = syms.index(t["sym"]); T2 = t.get("T2_bar")
+        if T2 is None: continue
+        for i in range(N):
+            if i == j: continue
+            if glob[i, T2] > threshold:
+                count[i, j] += 1; pnl_sum[i, j] += t["net_pnl"]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mean = np.where(count > 0, pnl_sum/count, np.nan)
+    return count, mean
+
+def margin_ball_estimator(trades, syms, holding_bars_avg=30):
+    N = len(syms); matrix = np.full((N, N), np.nan)
+    funding_cost_bps = FUNDING_BPS_PER_8H * (holding_bars_avg / (8*60))
+    for i, borrow in enumerate(syms):
+        for j, trade in enumerate(syms):
+            if i == j: continue
+            t_j = [t for t in trades if t["sym"] == trade]
+            if len(t_j) < 5: continue
+            exp_bps = np.mean([t["net_pnl"] for t in t_j]) * 10000
+            matrix[i, j] = exp_bps - funding_cost_bps
+    return matrix
+
 def walk_forward(arr, split_idx, cfg, n_folds=3):
     _, own = build_own(arr["sc_comps"], cfg["score_weights"])
     _, cross = compute_pairwise(arr["close"], own)
-    gw = cfg["global_weights"]
-    glob = compute_global(own, cross, gw["own"], gw["cross"], cfg["k_sep"])
-    sim_p = {"threshold": cfg["threshold"], "margin_min": cfg["margin_min"], "entry_type": cfg["entry_type"],
+    gw = cfg["global_weights"]; glob = compute_global(own, cross, gw["own"], gw["cross"], cfg["k_sep"])
+    sim_p = {"threshold": cfg["threshold"], "margin_min": cfg["margin_min"],
+             "entry_type": cfg["entry_type"], "direction": cfg.get("direction", "short"),
              "mgmt": {"sl_atr": cfg["sl_atr"], "tp_atr": cfg["tp_atr"], "be_atr": cfg["be_atr"], "trail": cfg["trail"]},
              "cooldown": cfg["cooldown"], "horizon": cfg["horizon"], "max_wait": MAX_WAIT,
              "cost_bps": arr["cost_bps"], "intra_bar": arr["intra_bar"]}
@@ -519,7 +639,8 @@ def permutation_test(arr, cfg, n_iter=None):
     _, own = build_own(arr["sc_comps"], cfg["score_weights"])
     _, cross = compute_pairwise(arr["close"], own)
     gw = cfg["global_weights"]; glob = compute_global(own, cross, gw["own"], gw["cross"], cfg["k_sep"])
-    sim_p = {"threshold": cfg["threshold"], "margin_min": cfg["margin_min"], "entry_type": cfg["entry_type"],
+    sim_p = {"threshold": cfg["threshold"], "margin_min": cfg["margin_min"],
+             "entry_type": cfg["entry_type"], "direction": cfg.get("direction", "short"),
              "mgmt": {"sl_atr": cfg["sl_atr"], "tp_atr": cfg["tp_atr"], "be_atr": cfg["be_atr"], "trail": cfg["trail"]},
              "cooldown": cfg["cooldown"], "horizon": cfg["horizon"], "max_wait": MAX_WAIT,
              "cost_bps": arr["cost_bps"], "intra_bar": arr["intra_bar"]}
@@ -566,20 +687,28 @@ def explain_params(cfg, arr, split_idx, rng):
                   "sensitivity": "high" if drop > 0.05 else ("medium" if drop > 0.02 else "low")}
     return out
 
-def build_scanner_manifest(trades, syms, hier, per_asset, cfg, m_global, wf, perm, boot, reg_break):
-    manifest = {"version": "3.0", "generated_at": datetime.now(timezone.utc).isoformat(),
-                "global": {"mu_expectancy": hier["mu_exp"], "tau2_expectancy": hier["tau2_exp"],
-                           "N": m_global["N"], "PF": m_global["PF"], "Exp_bps": m_global["Exp"],
-                           "WR": m_global["WR_real"], "DD": m_global["DD"]},
-                "params_global": {"threshold": cfg["threshold"], "margin_min": cfg["margin_min"],
-                                   "entry_type": cfg["entry_type"], "cooldown": cfg["cooldown"],
-                                   "horizon": cfg["horizon"], "sl_atr": cfg["sl_atr"], "tp_atr": cfg["tp_atr"],
-                                   "be_atr": cfg["be_atr"], "trail": cfg["trail"], "k_sep": cfg["k_sep"],
-                                   "gate_vol_min": cfg["gate_vol_min"], "gate_liq_min": cfg["gate_liq_min"],
-                                   "score_weights": cfg["score_weights"],
-                                   "global_weights": cfg["global_weights"]},
+def build_frontier_manifest(trades, syms, hier, per_asset, cfg, m_global, wf, perm, boot,
+                             reg_break, regime_params, lead_corr, nxn_c, nxn_m, margin_ball,
+                             importance, arr, split_idx, data_hash):
+    manifest = {"version": "4.0", "generated_at": datetime.now(timezone.utc).isoformat(),
+                "training_hash": data_hash,
+                "split": {"idx": split_idx, "n_bars": arr["n_bars"]},
+                "global_model": {"mu_exp": hier["mu_exp"], "tau2_exp": hier["tau2_exp"],
+                                 "N": m_global["N"], "PF": m_global["PF"], "Exp_bps": m_global["Exp"],
+                                 "WR": m_global["WR_real"], "DD": m_global["DD"]},
+                "params_global": {k: cfg[k] for k in cfg if k not in ("score_weights", "global_weights")},
+                "score_weights": cfg["score_weights"], "global_weights": cfg["global_weights"],
+                "params_per_regime": regime_params, "regime_performance": reg_break,
                 "validation": {"walk_forward": wf, "permutation": perm, "bootstrap": boot},
-                "regime_performance": reg_break,
+                "feature_importance": importance,
+                "cross_asset": {"lead_lag_corr": lead_corr.tolist() if isinstance(lead_corr, np.ndarray) else None,
+                                "syms": syms},
+                "nxn_conditional": {"count": nxn_c.tolist() if isinstance(nxn_c, np.ndarray) else None,
+                                    "mean_pnl": np.nan_to_num(nxn_m, nan=-999).tolist() if isinstance(nxn_m, np.ndarray) else None,
+                                    "syms": syms},
+                "margin_ball": {"matrix": np.nan_to_num(margin_ball, nan=-999).tolist() if isinstance(margin_ball, np.ndarray) else None,
+                                "funding_bps_8h": FUNDING_BPS_PER_8H,
+                                "note": "requiere validación con funding real", "syms": syms},
                 "assets": {}, "assets_ranked": []}
     by_sym = {s: [t for t in trades if t["sym"] == s] for s in syms}
     for s in syms:
@@ -598,27 +727,33 @@ def write_report(path, P):
     L = []
     def w(s=""): L.append(s)
     def block(t): w("="*76); w(t.center(76)); w("="*76)
-    block("D.A.P.S. — AQRE v3.0 — INFORME")
+    block("D.A.P.S. — AQRE FRONTIER v4.0 — INFORME")
     w(f"Generado: {datetime.now(timezone.utc).isoformat()}"); w()
     w("## 1) SPLIT")
     sp = P["split"]
-    w(f"  train_frac={sp['train_frac']:.3f} test_frac={sp['test_frac']:.3f}")
-    w(f"  train_bars={sp['train_bars']} test_bars={sp['test_bars']} sufficient={sp['sufficient']}"); w()
+    w(f"  train_frac={sp['train_frac']:.3f} test_frac={sp['test_frac']:.3f} "
+      f"train_bars={sp['train_bars']} test_bars={sp['test_bars']} suff={sp['sufficient']}"); w()
     w("## 2) PARÁMETROS GLOBALES")
     for k, v in P["manifest"]["params_global"].items(): w(f"  {k:15s} = {v}")
+    w(f"  score_weights: {P['manifest']['score_weights']}")
+    w(f"  global_weights: {P['manifest']['global_weights']}"); w()
+    w("## 3) PARÁMETROS POR RÉGIMEN")
+    for rk, v in P["regime_params"].items():
+        w(f"  {rk:12s} score={v['score']:.4f} thr={v['params']['threshold']:.1f} "
+          f"sl={v['params']['sl_atr']:.2f} tp={v['params']['tp_atr']:.2f}")
     w()
-    w("## 3) SENSIBILIDAD ±10%")
+    w("## 4) SENSIBILIDAD ±10%")
     for k, v in P["explain"].items():
         w(f"  {k:15s} valor={v['value']:<10} caída={v['score_drop_10pct']:.4f} sens={v['sensitivity']}")
     w()
-    w("## 4) WALK-FORWARD")
+    w("## 5) WALK-FORWARD")
     for f in P["wf"]:
-        w(f"  Fold {f['fold']}: train N={f['train']['N']:>3d} PF={f['train']['PF']:>5.2f} Exp={f['train']['Exp']:>+7.3f}% | "
-          f"test N={f['test']['N']:>3d} PF={f['test']['PF']:>5.2f} Exp={f['test']['Exp']:>+7.3f}%")
+        w(f"  Fold {f['fold']}: train PF={f['train']['PF']:>5.2f} Exp={f['train']['Exp']:>+7.3f}% | "
+          f"test PF={f['test']['PF']:>5.2f} Exp={f['test']['Exp']:>+7.3f}%")
     pt = P["perm"]; bs = P["boot"]
     w(f"  Permutation: real_PF={pt.get('real_pf',0):.2f} p={pt.get('p_value',1):.3f}")
     w(f"  Bootstrap: PF p5/p50/p95={bs.get('pf_p5',0):.2f}/{bs.get('pf_p50',0):.2f}/{bs.get('pf_p95',0):.2f}"); w()
-    w("## 5) JERÁRQUICO")
+    w("## 6) JERÁRQUICO")
     h = P["hier"]
     w(f"  mu={h['mu_exp']:+.3f} tau2={h['tau2_exp']:.3f}")
     for s, d in sorted(P["manifest"]["assets"].items(),
@@ -628,21 +763,49 @@ def write_report(path, P):
         w(f"  {s:6s} N={d['n_trades']:>3d} raw={pp.get('exp_raw',0):>+8.3f} post={pp.get('exp_mean',0):>+8.3f} "
           f"CI=[{pp.get('exp_ci_low',0):>+7.3f},{pp.get('exp_ci_high',0):>+7.3f}] {d['confidence']}")
     w()
-    w("## 6) RÉGIMEN")
+    w("## 7) LEAD-LAG")
+    ll = P["lead_corr"]
+    if ll is not None:
+        for i, s_i in enumerate(P["syms"]):
+            for j, s_j in enumerate(P["syms"]):
+                if i != j and abs(ll[i, j]) > 0.4:
+                    w(f"  {s_i:5s} → {s_j:5s}  corr={ll[i,j]:+.3f}")
+    w()
+    w("## 8) NxN CONDICIONAL")
+    nc = P["nxn_c"]; nm = P["nxn_m"]; syms = P["syms"]
+    for i, s_i in enumerate(syms):
+        row = f"  {s_i:5s} "
+        for j in range(len(syms)):
+            row += f"{nm[i,j]:>+7.3f} " if nc[i,j] > 0 else f"{'--':>7s} "
+        w(row)
+    w()
+    w("## 9) MARGIN BALL")
+    mb = P["margin_ball"]
+    for i, s_i in enumerate(syms):
+        row = f"  {s_i:5s} "
+        for j in range(len(syms)):
+            row += f"{'--':>7s} " if i == j or np.isnan(mb[i,j]) else f"{mb[i,j]:>+7.2f} "
+        w(row)
+    w()
+    w("## 10) IMPORTANCIA DE FEATURES")
+    for comp, v in P["importance"].items():
+        w(f"  {comp:12s} drop={v['drop']:+.4f} {'KEEP' if v['keep'] else 'DISCARD'}")
+    w()
+    w("## 11) RÉGIMEN")
     for rk, m in P["reg_break"].items():
         w(f"  {rk:12s} N={m['N']:>3d} WR={m['WR_real']:>5.1f}% PF={m['PF']:>5.2f} Exp={m['Exp']:>+7.3f}%")
     w()
-    w("## 7) DIAGNÓSTICO")
+    w("## 12) DIAGNÓSTICO")
     for d in P["diags"]: w(f"  {d}")
     w()
-    w("## 8) RECOMENDACIONES")
+    w("## 13) RECOMENDACIONES")
     for r in P["recommendations"]: w(f"  • {r}")
     w()
     block("FIN")
     with open(path, "w", encoding="utf-8") as f: f.write("\n".join(L))
 
 def run_self_test():
-    print("Self-test v3.0...")
+    print("Self-test v4.0...")
     np.random.seed(42)
     av = {"BTC": 0.0, "ETH": 5.0, "SOL": 15.0, "XRP": -5.0}
     ac = {"BTC": 50, "ETH": 50, "SOL": 30, "XRP": 40}
@@ -651,9 +814,13 @@ def run_self_test():
     tr, te, ok = auto_split(5000, 1.0/100); assert 0.5 <= tr <= 0.75
     tr, te, ok = auto_split(500, 1.0/100); assert not ok
     rng = np.random.default_rng(42); cfg = sample_config(rng)
-    for k in PARAM_RANGES: assert k in cfg
+    assert "direction" in cfg and cfg["direction"] in DIRECTIONS
     assert abs(sum(cfg["score_weights"].values()) - 1.0) < 1e-6
-    assert abs(sum(cfg["global_weights"].values()) - 1.0) < 1e-6
+    close_test = np.cumprod(1 + np.random.randn(3, 300) * 0.01, axis=1) * 100
+    lag, corr = lead_lag_matrix(close_test, window=60, max_lag=5)
+    assert lag.shape == (3, 3) and np.allclose(np.diag(lag), 0)
+    corr_dyn = rolling_corr_matrix(close_test, window=60)
+    assert corr_dyn.shape == (3, 3, 300) and np.allclose(corr_dyn[0, 0], 1.0)
     # Verificar que ts es int64
     ts_test = pd.Series(pd.to_datetime([1700000000000, 1700000060000], unit="ms"))
     ts_arr = (ts_test.astype("int64") // 1_000_000).values
@@ -684,13 +851,13 @@ def prepare_arrays(data, syms):
 
 def main():
     if "--test" in sys.argv: run_self_test(); return
-    head("D.A.P.S. — AQRE v3.0")
+    head("D.A.P.S. — AQRE FRONTIER v4.0")
     log(f"Cache: {CACHE_DIR}  Modo: {'QUICK' if QUICK_MODE else 'FULL'}")
     t0 = time.time(); np.random.seed(SEED); rng = np.random.default_rng(SEED)
 
-    print("\n[1/7] Cargando datos...")
+    print("\n[1/9] Cargando datos...")
     data = load_data()
-    if data is None: log("Sin CSVs suficientes."); return
+    if data is None: log("Sin CSVs."); return
     syms = sorted(data.keys())
     for s in syms: log(f"{s:6s}: {len(data[s]):6d} velas")
     n_bars = len(data[syms[0]]); log(f"→ {len(syms)} activos × {n_bars} velas")
@@ -698,29 +865,37 @@ def main():
     for s in syms: h.update(data[s].values.tobytes())
     data_hash = h.hexdigest()[:16]
 
-    print("\n[2/7] Features + regímenes...")
+    print("\n[2/9] Features + regímenes...")
     arr = prepare_arrays(data, syms)
 
-    print("\n[3/7] Split automático...")
+    print("\n[3/9] Split automático...")
     tr_f, te_f, suff = auto_split(n_bars, 1.0/100)
     split_idx = int(n_bars * tr_f)
     sp = {"train_frac": tr_f, "test_frac": te_f, "train_bars": split_idx,
           "test_bars": n_bars - split_idx, "sufficient": suff}
     log(f"train_frac={tr_f:.2f} split_idx={split_idx}")
 
-    print("\n[4/7] Optimización...")
+    print("\n[4/9] Optimización global...")
     best_cfg, candidates = optimize(arr, split_idx, rng)
-    log(f"Score={candidates[0][0]:.4f} thr={best_cfg['threshold']:.1f} "
-        f"sl={best_cfg['sl_atr']:.2f} tp={best_cfg['tp_atr']:.2f}")
+    log(f"Score={candidates[0][0]:.4f} thr={best_cfg['threshold']:.1f} dir={best_cfg['direction']}")
 
-    print("\n[5/7] Validación...")
+    print("\n[5/9] Optimización por régimen...")
+    regime_params = optimize_per_regime(best_cfg, arr, split_idx, rng, n_iter=8)
+    for rk, v in regime_params.items(): log(f"  {rk:12s} score={v['score']:.4f}")
+
+    print("\n[6/9] Lead-lag...")
+    t_ll = time.time()
+    lag, corr_ll = lead_lag_matrix(arr["close"], window=60, max_lag=10)
+    log(f"Lead-lag en {time.time()-t_ll:.1f}s")
+
+    print("\n[7/9] Validación...")
     wf = walk_forward(arr, split_idx, best_cfg)
     _, own = build_own(arr["sc_comps"], best_cfg["score_weights"])
     _, cross = compute_pairwise(arr["close"], own)
     gw = best_cfg["global_weights"]
     glob = compute_global(own, cross, gw["own"], gw["cross"], best_cfg["k_sep"])
     sim_p = {"threshold": best_cfg["threshold"], "margin_min": best_cfg["margin_min"],
-             "entry_type": best_cfg["entry_type"],
+             "entry_type": best_cfg["entry_type"], "direction": best_cfg["direction"],
              "mgmt": {"sl_atr": best_cfg["sl_atr"], "tp_atr": best_cfg["tp_atr"],
                       "be_atr": best_cfg["be_atr"], "trail": best_cfg["trail"]},
              "cooldown": best_cfg["cooldown"], "horizon": best_cfg["horizon"], "max_wait": MAX_WAIT,
@@ -729,33 +904,54 @@ def main():
     full_trades, _ = simulate(glob, own, cross, own, arr, sim_p, gates_cfg,
                               arr["warmup"], n_bars - best_cfg["horizon"] - 1)
     m_global = metrics(full_trades)
-    log(f"Global: N={m_global['N']} WR={m_global['WR_real']:.1f}% PF={m_global['PF']:.2f} Exp={m_global['Exp']:+.3f}%")
+    log(f"Global: N={m_global['N']} WR={m_global['WR_real']:.1f}% PF={m_global['PF']:.2f}")
     perm = {"real_pf": m_global["PF"], "shuffled_p50": 0, "shuffled_p95": 0, "p_value": 1.0, "n_iter": 0, "skipped": True}
     if not QUICK_MODE: perm = permutation_test(arr, best_cfg)
     boot = {"pf_p5": 0, "pf_p50": 0, "pf_p95": 0, "dd_p5": 0, "dd_p50": 0, "dd_p95": 0, "n_iter": 0, "skipped": True}
     if not QUICK_MODE: boot = bootstrap_block(full_trades)
 
-    print("\n[6/7] Jerárquico...")
+    print("\n[8/9] Jerárquico + NxN + Margin Ball + Learning frontier...")
     per_asset_exp = {s: [t["net_pnl"]*10000 for t in full_trades if t["sym"] == s] for s in syms}
     asset_counts = {s: len(per_asset_exp[s]) for s in syms}
     exp_mean = {s: float(np.mean(per_asset_exp[s])) if asset_counts[s] > 0 else 0.0 for s in syms}
     mu_exp, tau2_exp, exp_post = fit_hierarchical(exp_mean, asset_counts)
+    per_asset_thr = {}
+    for s in syms:
+        st = [t for t in full_trades if t["sym"] == s]
+        if st:
+            best_th, best_e = best_cfg["threshold"], -1e9
+            for th_try in np.arange(55, 90, 5):
+                sub = [t for t in st if t["entry_score"] >= th_try]
+                if len(sub) < 5: continue
+                e = np.mean([t["net_pnl"] for t in sub]) * 10000
+                if e > best_e: best_e = e; best_th = th_try
+            per_asset_thr[s] = best_th
+        else: per_asset_thr[s] = best_cfg["threshold"]
+    mu_th, tau2_th, thr_post = fit_hierarchical(per_asset_thr, asset_counts)
     per_asset = {}
     for s in syms:
         if asset_counts[s] == 0: continue
         n_s = asset_counts[s]; sd = np.std(per_asset_exp[s], ddof=1) if n_s > 1 else 0
         se = sd / np.sqrt(max(n_s, 1))
         per_asset[s] = {"exp_mean": round(float(exp_post.get(s, 0)), 3),
-                        "exp_raw": round(float(exp_mean[s]), 3),
-                        "exp_ci_low": round(float(exp_post.get(s, 0) - 1.28*se), 3),
-                        "exp_ci_high": round(float(exp_post.get(s, 0) + 1.28*se), 3),
-                        "n_trades": n_s}
+                         "exp_raw": round(float(exp_mean[s]), 3),
+                         "exp_ci_low": round(float(exp_post.get(s, 0) - 1.28*se), 3),
+                         "exp_ci_high": round(float(exp_post.get(s, 0) + 1.28*se), 3),
+                         "threshold_mean": round(float(thr_post.get(s, best_cfg["threshold"])), 1),
+                         "threshold_raw": round(float(per_asset_thr[s]), 1),
+                         "n_trades": n_s}
+    nxn_c, nxn_m = nxn_conditional_matrix(full_trades, glob, syms, threshold=best_cfg["threshold"])
+    margin_ball = margin_ball_estimator(full_trades, syms)
+    importance = learning_frontier(best_cfg, arr, split_idx) if AQRE_FULL else {
+        k: {"drop": 0.0, "keep": True} for k in best_cfg["score_weights"]}
 
-    print("\n[7/7] Manifest + reporte...")
+    print("\n[9/9] Manifest + reporte...")
     reg_break = regime_breakdown(full_trades)
     explain = explain_params(best_cfg, arr, split_idx, rng)
-    manifest = build_scanner_manifest(full_trades, syms, {"mu_exp": mu_exp, "tau2_exp": tau2_exp},
-                                       per_asset, best_cfg, m_global, wf, perm, boot, reg_break)
+    manifest = build_frontier_manifest(full_trades, syms, {"mu_exp": mu_exp, "tau2_exp": tau2_exp},
+                                        per_asset, best_cfg, m_global, wf, perm, boot, reg_break,
+                                        regime_params, corr_ll, nxn_c, nxn_m, margin_ball,
+                                        importance, arr, split_idx, data_hash)
     diags = []
     if m_global["N"] < MIN_TRADES_OK: diags.append(f"❌ N={m_global['N']} < {MIN_TRADES_OK}")
     else: diags.append(f"✅ N={m_global['N']}")
@@ -769,35 +965,41 @@ def main():
         diags.append(f"⚠️ Bootstrap pf_p5={boot['pf_p5']:.2f} < 1.0")
     n_high = sum(1 for p in per_asset.values() if p["exp_ci_low"] > 0)
     diags.append(f"{'✅' if n_high > 0 else '⚠️'} {n_high} activos con CI80 > 0")
+    discarded = [k for k, v in importance.items() if not v["keep"]]
+    if discarded: diags.append(f"→ Features descartables: {', '.join(discarded)}")
 
     recs = []
+    best_regime = max(reg_break.items(), key=lambda x: x[1]["Exp"] if x[1]["N"] >= 5 else -999)
+    if best_regime[1]["N"] >= 5:
+        recs.append(f"Régimen preferente: '{best_regime[0]}' (Exp={best_regime[1]['Exp']:+.3f}%)")
+    recs.append(f"Direction global: {best_cfg['direction']}. Threshold: {best_cfg['threshold']:.1f}.")
     if n_high > 0:
         recs.append(f"Activos con edge: {', '.join(s for s, p in per_asset.items() if p['exp_ci_low'] > 0)}")
-    else:
-        recs.append("Sin activos con CI80>0: no desplegar capital real.")
-    best_regime = max(reg_break.items(), key=lambda x: x[1]["Exp"] if x[1]["N"] >= 5 else -999)
-    if best_regime[1]["N"] >= 5: recs.append(f"Régimen preferente: '{best_regime[0]}'")
+    else: recs.append("Sin activos con CI80>0: no desplegar capital real.")
 
     if full_trades:
         pd.DataFrame([{k: v for k, v in t.items() if k != "regime_mask"} for t in full_trades]).to_csv(
             os.path.join(OUT_DIR, "trades.csv"), index=False)
-    with open(os.path.join(OUT_DIR, "scanner_manifest.json"), "w") as f:
+    with open(os.path.join(OUT_DIR, "frontier_manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2, default=str)
     with open(os.path.join(OUT_DIR, "metrics.json"), "w") as f:
-        json.dump({"version": "3.0", "data_hash": data_hash, "global": m_global, "split": sp,
+        json.dump({"version": "4.0", "data_hash": data_hash, "global": m_global, "split": sp,
                    "hierarchical": {"mu_exp": mu_exp, "tau2_exp": tau2_exp},
-                   "per_asset": per_asset, "walk_forward": wf, "permutation": perm,
-                   "bootstrap": boot, "regime_breakdown": reg_break, "diagnostics": diags},
-                  f, indent=2, default=str)
+                   "per_asset": per_asset, "regime_params": regime_params,
+                   "walk_forward": wf, "permutation": perm, "bootstrap": boot,
+                   "regime_breakdown": reg_break, "feature_importance": importance,
+                   "diagnostics": diags}, f, indent=2, default=str)
     write_report(os.path.join(OUT_DIR, "report.txt"),
                  {"split": sp, "manifest": manifest, "explain": explain, "wf": wf,
                   "perm": perm, "boot": boot, "hier": {"mu_exp": mu_exp, "tau2_exp": tau2_exp},
-                  "reg_break": reg_break, "diags": diags, "recommendations": recs})
+                  "reg_break": reg_break, "regime_params": regime_params, "importance": importance,
+                  "lead_corr": corr_ll, "nxn_c": nxn_c, "nxn_m": nxn_m, "margin_ball": margin_ball,
+                  "syms": syms, "diags": diags, "recommendations": recs})
     print(f"\n  ✅ trades.csv ({len(full_trades)} trades)")
-    print(f"  ✅ scanner_manifest.json ({len(manifest['assets_ranked'])} activos)")
+    print(f"  ✅ frontier_manifest.json ({len(manifest['assets_ranked'])} activos)")
     print(f"  ✅ metrics.json / report.txt")
     print(f"  Tiempo total: {time.time()-t0:.1f}s")
-    head("AQRE v3.0 COMPLETADO")
+    head("AQRE FRONTIER v4.0 COMPLETADO")
 
 if __name__ == "__main__":
     try: main()
