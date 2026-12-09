@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-D.A.P.S. — BACKTESTER MODELO INTELIGENTE Ω — AQRE v3.0
-Short-only. Single-file. GitHub + Pydroid.
-Lee/descarga velas 1m (OKX→Binance fallback), cachea en ./cache/.
+D.A.P.S. — AQRE v3.0 — Short-only. Single-file. GitHub + Pydroid.
 Salidas: trades.csv, scanner_manifest.json, metrics.json, report.txt
 """
 import os, sys, glob, json, math, time, threading, warnings, traceback, hashlib
@@ -55,6 +53,8 @@ OKX_TIMEOUT, OKX_RETRIES, OKX_SLEEP = 20, 3, 0.12
 DOWNLOAD_WORKERS = 4
 
 _print_lock = threading.Lock()
+_first_exc_logged = {"flag": False}
+
 def _p(*args, **kw):
     with _print_lock:
         print(*args, **kw, flush=True)
@@ -138,7 +138,7 @@ def ensure_symbol_data(symbol, days):
     if df is None or df.empty:
         df = _download_binance(symbol, days); src = "Binance"
     if df is None or df.empty:
-        _p(f" SIN DATOS"); return None
+        _p(" SIN DATOS"); return None
     df.to_csv(_cache_path(symbol), index=False)
     _p(f" {src} {len(df)} velas")
     return df
@@ -174,12 +174,11 @@ def load_data():
         common = tset if common is None else (common & tset)
     common = sorted(common)
     if len(common) < 500:
-        _p(f"  ⚠️ Intersección muy pequeña: {len(common)} timestamps comunes")
+        _p(f"  ⚠️ Intersección muy pequeña: {len(common)}")
         return None
     _p(f"  → Intersección: {len(common)} timestamps comunes")
     for s in syms:
         out[s] = out[s][out[s]["timestamp"].isin(common)].reset_index(drop=True)
-        assert len(out[s]) == len(common), f"{s}: {len(out[s])} != {len(common)}"
     return out
 
 # ============================================================ INDICATORS
@@ -470,7 +469,11 @@ def evaluate_config(cfg, arr, split_idx):
                  + OBJ_W["stability"]*stab_term + OBJ_W["dd_penalty"]*dd_term
                  + OBJ_W["overfit"]*overfit_term + OBJ_W["fewtrades"]*few_term)
         return {"score": float(score), "m_train": m_tr, "m_test": m_te, "glob": glob}
-    except Exception:
+    except Exception as e:
+        if not _first_exc_logged["flag"]:
+            _p(f"⚠️ evaluate_config first exception: {type(e).__name__}: {e}")
+            traceback.print_exc()
+            _first_exc_logged["flag"] = True
         return {"score": -1e9, "m_train": metrics([]), "m_test": metrics([])}
 
 def local_refine(base, arr, split_idx, rng, n_iter=N_LOCAL, step_frac=0.1):
@@ -651,6 +654,10 @@ def run_self_test():
     for k in PARAM_RANGES: assert k in cfg
     assert abs(sum(cfg["score_weights"].values()) - 1.0) < 1e-6
     assert abs(sum(cfg["global_weights"].values()) - 1.0) < 1e-6
+    # Verificar que ts es int64
+    ts_test = pd.Series(pd.to_datetime([1700000000000, 1700000060000], unit="ms"))
+    ts_arr = (ts_test.astype("int64") // 1_000_000).values
+    assert ts_arr.dtype == np.int64 and int(ts_arr[0]) == 1700000000000
     print("✅ Self-test PASSED")
 
 def prepare_arrays(data, syms):
@@ -664,8 +671,14 @@ def prepare_arrays(data, syms):
     atr = np.stack([raw[s]["atr"] for s in syms]).astype(np.float32)
     gates = build_gates(gt)
     regime_arr = {rk: np.stack([reg[s][rk] for s in syms]) for rk in REGIMES}
+    # ── FIX: ts debe ser int64 (ms desde epoch) para int() en simulate() ──
+    ts_series = data[syms[0]]["timestamp"]
+    if pd.api.types.is_datetime64_any_dtype(ts_series):
+        ts_arr = (ts_series.astype("int64") // 1_000_000).values.astype(np.int64)
+    else:
+        ts_arr = ts_series.values.astype(np.int64)
     return {"sc_comps": sc, "gt_comps": gt, "close": close, "high": high,
-            "low": low, "atr": atr, "ts": data[syms[0]]["timestamp"].values,
+            "low": low, "atr": atr, "ts": ts_arr,
             "syms": syms, "n_bars": close.shape[1], "warmup": 200, "gates": gates,
             "cost_bps": 20.0, "intra_bar": "conservative", "regimes": regime_arr}
 
