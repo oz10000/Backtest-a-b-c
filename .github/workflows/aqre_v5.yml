@@ -1,0 +1,81 @@
+name: AQRE v5.0 — Framework + Scanner
+
+on:
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: "Símbolos (coma)"
+        default: "BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC"
+      days:
+        description: "Días de velas 1m"
+        default: "30"
+      full:
+        description: "Modo FULL (feature importance) [0/1]"
+        default: "1"
+  push:
+    branches: [main]
+    paths:
+      - "aqre_core.py"
+      - "backtester_v5.py"
+      - ".github/workflows/aqre_v5.yml"
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      AQRE_SYMBOLS:  ${{ github.event.inputs.symbols || 'BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC' }}
+      AQRE_DAYS:     ${{ github.event.inputs.days    || '30' }}
+      AQRE_FULL:     ${{ github.event.inputs.full    || '1' }}
+      AQRE_FORCE_DL: "0"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pandas requests
+
+      - name: Compute cache key
+        id: ck
+        run: |
+          SYM=$(echo "$AQRE_SYMBOLS" | tr ',' '-')
+          K="aqre-v5-${SYM}-d${AQRE_DAYS}"
+          echo "key=${K:0:120}" >> $GITHUB_OUTPUT
+
+      - name: Cache velas
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: ${{ steps.ck.outputs.key }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ steps.ck.outputs.key }}-
+            aqre-v5-
+
+      - name: Self-test
+        run: python backtester_v5.py --test
+
+      - name: Run Framework
+        run: python backtester_v5.py
+
+      - name: Run Scanner (single snapshot)
+        run: python scanner_alpha_v5.py
+        continue-on-error: true
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aqre-v5-results
+          path: |
+            manifest.json
+            report.txt
+          retention-days: 30
