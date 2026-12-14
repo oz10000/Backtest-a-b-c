@@ -1,4 +1,4 @@
-name: Backtester Inteligente Omega — D.A.P.S.
+name: Backtester Inteligente Omega — D.A.P.S. v7.2
 
 on:
   workflow_dispatch:
@@ -7,29 +7,25 @@ on:
         description: "Símbolos (coma)"
         default: "BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC"
       days:
-        description: "Días de velas 1m"
-        default: "7"
+        description: "Días de velas 1m (default 90 = 3 meses)"
+        default: "90"
       quick:
         description: "QUICK mode [0/1]"
-        default: "0"
-      full:
-        description: "Full mode [0/1]"
         default: "0"
   push:
     branches: [main]
     paths:
       - "backtester_inteligente.py"
-      - ".github/workflows/backtester_inteligente.yml"
+      - ".github/workflows/aqre_b5.yml"
 
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 360    # 6h max — grid search 90d puede tardar
     env:
       AQRE_SYMBOLS:  ${{ github.event.inputs.symbols || 'BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC' }}
-      AQRE_DAYS:     ${{ github.event.inputs.days    || '7' }}
+      AQRE_DAYS:     ${{ github.event.inputs.days    || '90' }}
       AQRE_QUICK:    ${{ github.event.inputs.quick   || '0' }}
-      AQRE_FULL:     ${{ github.event.inputs.full    || '0' }}
       AQRE_FORCE_DL: "0"
 
     steps:
@@ -67,34 +63,33 @@ jobs:
       - name: Self-test
         run: python backtester_inteligente.py --test
 
-      - name: Run Backtester
-        run: python backtester_inteligente.py
+      - name: Run Backtester (90 días + grid search)
+        run: python backtester_inteligente.py --days ${{ env.AQRE_DAYS }}
 
-      - name: Upload artifacts
+      - name: List output files BEFORE upload
+        if: always()
+        run: |
+          echo "=== PWD ==="
+          pwd
+          echo "=== Files in root ==="
+          ls -la *.zip *.json *.csv *.txt 2>&1 || true
+          echo "=== Contents of ZIP ==="
+          unzip -l daps_v7_report.zip 2>&1 || true
+
+      - name: Upload ZIP artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: backtester-inteligente-results
-          path: |
-            report.txt
-            trades.csv
-            per_asset.csv
-            per_direction.csv
-            per_day.csv
-            per_hour.csv
-            combined_*.csv
-            mfe_mae.csv
-            tp_study.csv
-            sl_study.csv
-            be_study.csv
-            duration.csv
-            activation.csv
-            capture.csv
-            stability.csv
-            asset_quality.csv
-            regime.csv
-            parameter_sensitivity.csv
-            feature_importance.csv
-            audit.json
-            validation.json
-          retention-days: 30
+          name: daps-v7-report-${{ github.run_number }}
+          path: daps_v7_report.zip
+          retention-days: 90
+          if-no-files-found: error    # falla si no lo encuentra → visible en el log
+
+      - name: Upload JSON (backup, por si ZIP falla)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daps-v7-json-${{ github.run_number }}
+          path: report_full.json
+          retention-days: 90
+          if-no-files-found: warn
