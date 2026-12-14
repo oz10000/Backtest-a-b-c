@@ -15,13 +15,10 @@ Cambios respecto al backtester original:
   * Auditoria: look-ahead, leakage, execution bias, selection bias,
     overfitting, p-hacking, multiple testing.
 
-Fix v3:
-  * _safe_tanh preserva Series.
-  * evaluate_train_val: NO rechaza Exp_bps < 0 (score ya lo penaliza via tanh).
-  * N thresholds relajados: 3 val / 5 train.
-  * simulate: si margin>=mm en el bar de senal, T1=T0 (confirmacion rapida).
-  * Fallback config si optimize devuelve None.
-  * Reporte siempre producido (incluso sin deploy).
+Fix v4:
+  * build_store convierte ts de nanosegundos a milisegundos (// 1_000_000).
+    Todos los consumidores (per_hour, per_day, combined, stability, etc.)
+    asumen ms. Sin este fix -> ValueError: year 58919 is out of range.
 
 Uso:
     python backtester_inteligente.py --test
@@ -112,7 +109,6 @@ OBJ_W = {"expectancy": 0.35, "pf_bonus": 0.15, "stability": 0.15,
 THRESHOLDS_PCT = [0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 1.00]
 MIN_SUBGROUP_N = 5
 
-# N thresholds: minimos para consider a config "scorable"
 MIN_N_VAL = 3
 MIN_N_TRAIN = 5
 
@@ -513,6 +509,7 @@ def _glob_for(arr, cfg):
 # PREPARACION
 # ══════════════════════════════════════════════════════════════════════════
 def build_store(data):
+    """Extrae arrays por simbolo. ts en MILISEGUNDOS (ns // 1e6)."""
     store = {}
     for s in data:
         sc, gt, raw = compute_features(data[s])
@@ -523,7 +520,8 @@ def build_store(data):
             "high": data[s]["high"].values.astype(np.float32),
             "low": data[s]["low"].values.astype(np.float32),
             "open": data[s]["open"].values.astype(np.float32),
-            "ts": data[s]["timestamp"].astype("int64").values,
+            # FIX v4: datetime64[ns] -> int64 -> ms
+            "ts": (data[s]["timestamp"].astype("int64") // 1_000_000).values,
         }
     return store
 
@@ -787,14 +785,12 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end, entry_execution="clo
                     pend = None
             continue
 
-        # ── Nueva senal (sin cooldown) ──
         sc = G[:, i]
         if not np.any(np.isfinite(sc)):
             continue
         srt = np.argsort(-sc); ti = int(srt[0]); ts_ = float(sc[ti])
         if ts_ < th:
             continue
-        # Margin fast-path: si margin ya cumple en el bar de senal, T1 = T0
         si2 = int(srt[1]) if n_a >= 2 else -1
         mg_now = (ts_ - float(sc[si2])) if si2 >= 0 else 999.0
         if mg_now >= mm:
@@ -1000,7 +996,7 @@ def sample_cfg(rng):
 def evaluate_train_val(arr, cfg, splits):
     """
     Score SOLO con train+val. Test nunca se toca.
-    Ya NO rechaza Exp_bps < 0 (el score lo penaliza via tanh).
+    NO rechaza Exp_bps < 0 (el score lo penaliza via tanh).
     Solo rechaza configs con N < minimos (MIN_N_VAL / MIN_N_TRAIN).
     """
     try:
@@ -1011,11 +1007,9 @@ def evaluate_train_val(arr, cfg, splits):
         va = simulate(glob, arr, cfg, gates_cfg,
                       splits["train_end"], splits["val_end"])[0]
         m_tr = metrics(tr); m_va = metrics(va)
-        # Solo rechazar si N insuficiente para medir algo
         if m_va["N"] < MIN_N_VAL or m_tr["N"] < MIN_N_TRAIN:
             return {"score": -1e9, "m_train": m_tr, "m_valid": m_va,
                     "reason": f"insufficient_N(tr={m_tr['N']},va={m_va['N']})"}
-        # NO rechazar Exp < 0 — tanh lo penaliza naturalmente
         exp_t = float(np.tanh(m_va["Exp_bps"] / 5.0))
         pf_v = 5.0 if m_va["PF"] == "inf" else m_va["PF"]
         pf_t = float(np.clip((pf_v - 1.0) * 2, -1, 1))
@@ -2050,6 +2044,15 @@ def self_test():
             "volume": np.abs(rng.standard_normal(600) * 1000) + 500,
         })
     arr = prepare(dfs)
+    # Validar ts en milisegundos (fix v4)
+    ts_min = int(arr["ts"].min())
+    ts_max = int(arr["ts"].max())
+    assert 1_000_000_000_000 < ts_min < 9_999_999_999_999, \
+        f"ts.min={ts_min} no parece estar en ms"
+    assert 1_000_000_000_000 < ts_max < 9_999_999_999_999, \
+        f"ts.max={ts_max} no parece estar en ms"
+    # datetime.fromtimestamp debe funcionar (era el bug)
+    _ = datetime.fromtimestamp(ts_max / 1000, tz=timezone.utc)
     sc, gt, raw = compute_features(dfs["BTC"])
     assert "momentum" in sc and "atr" in raw
     assert metrics([])["N"] == 0
@@ -2060,10 +2063,14 @@ def self_test():
                             {"vol_min": 0.5, "liq_min": 0.3},
                             WARMUP_BARS, arr["n_bars"])
     assert isinstance(trades, list) and isinstance(log_, list)
-    # Test fallback_cfg
+    # Validar per_hour_stats si hay trades (era el crash point)
+    if trades:
+        _ = per_hour_stats(trades)
+        _ = combined_stats(trades, ["sym", "hour"])
+        _ = stability_index(trades)
     fc = fallback_cfg()
     assert fc["threshold"] == 60.0 and fc["cooldown"] == 0
-    print("Self-test PASSED")
+    print(f"Self-test PASSED (ts in ms: {ts_min}..{ts_max})")
 
 def main():
     if "--test" in sys.argv:
