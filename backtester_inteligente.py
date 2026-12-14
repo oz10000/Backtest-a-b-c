@@ -15,10 +15,10 @@ Cambios respecto al backtester original:
   * Auditoria: look-ahead, leakage, execution bias, selection bias,
     overfitting, p-hacking, multiple testing.
 
-Fix v4:
-  * build_store convierte ts de nanosegundos a milisegundos (// 1_000_000).
-    Todos los consumidores (per_hour, per_day, combined, stability, etc.)
-    asumen ms. Sin este fix -> ValueError: year 58919 is out of range.
+Fix v5:
+  * combined_stats incluye "net" y "cls" en el dict base.
+    Antes -> KeyError: 'net'.
+  * Guard `if not trades: return []` al inicio de combined_stats.
 
 Uso:
     python backtester_inteligente.py --test
@@ -520,7 +520,6 @@ def build_store(data):
             "high": data[s]["high"].values.astype(np.float32),
             "low": data[s]["low"].values.astype(np.float32),
             "open": data[s]["open"].values.astype(np.float32),
-            # FIX v4: datetime64[ns] -> int64 -> ms
             "ts": (data[s]["timestamp"].astype("int64") // 1_000_000).values,
         }
     return store
@@ -994,11 +993,6 @@ def sample_cfg(rng):
     return cfg
 
 def evaluate_train_val(arr, cfg, splits):
-    """
-    Score SOLO con train+val. Test nunca se toca.
-    NO rechaza Exp_bps < 0 (el score lo penaliza via tanh).
-    Solo rechaza configs con N < minimos (MIN_N_VAL / MIN_N_TRAIN).
-    """
     try:
         glob = _glob_for(arr, cfg)
         gates_cfg = {"vol_min": cfg["gate_vol_min"], "liq_min": cfg["gate_liq_min"]}
@@ -1234,20 +1228,31 @@ def per_hour_stats(trades):
     return out
 
 def combined_stats(trades, keys, min_n=MIN_SUBGROUP_N):
+    """Agrupa trades por combinacion de keys. Guards: trades vacio, keys sin
+    matches. Incluye net/cls en el dict base (era el bug KeyError: 'net')."""
+    if not trades:
+        return []
     rows = []
     for t in trades:
-        base = {"sym": t["sym"], "dir": t["dir"],
-                "day": datetime.fromtimestamp(t["T2"] / 1000, tz=timezone.utc).strftime("%A"),
-                "hour": datetime.fromtimestamp(t["T2"] / 1000, tz=timezone.utc).hour,
-                "regime": [rk for rk, v in t.get("regime", {}).items() if v == 1]}
+        base = {
+            "sym": t["sym"],
+            "dir": t["dir"],
+            "day": datetime.fromtimestamp(t["T2"] / 1000, tz=timezone.utc).strftime("%A"),
+            "hour": datetime.fromtimestamp(t["T2"] / 1000, tz=timezone.utc).hour,
+            "regime": [rk for rk, v in t.get("regime", {}).items() if v == 1],
+            "net": t["net"],         # FIX v5: net incluido en base
+            "cls": t["cls"],         # FIX v5: cls para futuras extensiones
+        }
         if "regime" in keys:
             for rk in base["regime"]:
                 row = dict(base); row["regime"] = rk
                 rows.append(row)
         else:
             rows.append(base)
+    if not rows:
+        return []
     df = pd.DataFrame(rows)
-    if df.empty:
+    if df.empty or not set(keys).issubset(df.columns):
         return []
     out = []
     for g, sub in df.groupby(keys):
@@ -2044,14 +2049,12 @@ def self_test():
             "volume": np.abs(rng.standard_normal(600) * 1000) + 500,
         })
     arr = prepare(dfs)
-    # Validar ts en milisegundos (fix v4)
     ts_min = int(arr["ts"].min())
     ts_max = int(arr["ts"].max())
     assert 1_000_000_000_000 < ts_min < 9_999_999_999_999, \
         f"ts.min={ts_min} no parece estar en ms"
     assert 1_000_000_000_000 < ts_max < 9_999_999_999_999, \
         f"ts.max={ts_max} no parece estar en ms"
-    # datetime.fromtimestamp debe funcionar (era el bug)
     _ = datetime.fromtimestamp(ts_max / 1000, tz=timezone.utc)
     sc, gt, raw = compute_features(dfs["BTC"])
     assert "momentum" in sc and "atr" in raw
@@ -2063,14 +2066,23 @@ def self_test():
                             {"vol_min": 0.5, "liq_min": 0.3},
                             WARMUP_BARS, arr["n_bars"])
     assert isinstance(trades, list) and isinstance(log_, list)
-    # Validar per_hour_stats si hay trades (era el crash point)
+    # Test combined_stats con trades reales (era el crash point)
     if trades:
         _ = per_hour_stats(trades)
         _ = combined_stats(trades, ["sym", "hour"])
+        _ = combined_stats(trades, ["sym", "day"])
+        _ = combined_stats(trades, ["sym", "dir"])
+        _ = combined_stats(trades, ["sym", "regime"])
+        _ = combined_stats(trades, ["hour", "regime"])
         _ = stability_index(trades)
+    # Test combined_stats con trades vacios (debe devolver [])
+    assert combined_stats([], ["sym", "hour"]) == []
+    # Test combined_stats con trades sin regime match (keys=['sym','regime'])
+    # debe devolver lista vacia o parcial sin crash
+    _ = combined_stats(trades[:5], ["sym", "regime"])
     fc = fallback_cfg()
     assert fc["threshold"] == 60.0 and fc["cooldown"] == 0
-    print(f"Self-test PASSED (ts in ms: {ts_min}..{ts_max})")
+    print(f"Self-test PASSED (ts in ms: {ts_min}..{ts_max}, trades={len(trades)})")
 
 def main():
     if "--test" in sys.argv:
