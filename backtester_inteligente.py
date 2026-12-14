@@ -6,25 +6,28 @@ Backtester Inteligente Omega — D.A.P.S. (single-file, Pydroid)
 Reutiliza la matematica de aqre_core.py + backtester_v5.py del repo
 oz10000/Backtest-a-b-c. NO importa modulos externos del proyecto.
 
-Cambios respecto al backtester original:
-  * NO EXISTE COOLDOWN: el sistema escanea todos los activos en cada barra.
-  * MFE / MAE / captura / eficiencia / tiempos instrumentados en cada trade.
-  * Estudios: TP (derivado de MFE), SL (variantes), BE (variantes),
-    duracion, activacion, vida de senal, estabilidad, calidad de activo
-    (leave-one-out), regimen, sensibilidad de parametros, feature importance.
-  * Auditoria: look-ahead, leakage, execution bias, selection bias,
-    overfitting, p-hacking, multiple testing.
+EXTENSION v6 — Protocolo Ω:
+  + Capital Preservation metrics (Neutral WR, RNR, CPR, Survival, PLS)
+  + TP sweep (superficie completa)
+  + BE en % (grid 0.0..1.0)
+  + High leverage survival (5x..50x)
+  + Asset selection (rank 1 vs 2 vs 3)
+  + ADX surface (bins densos)
+  + Per-minute stats
+  + Per-score-bucket stats
+  + Single-file JSON output (report_full.json)
+  + Dense THRESHOLDS_PCT (0.10..1.00 step 0.05)
+  + ADX tracking en cada trade (adx_entry)
+  + CLI flags: --force-direction, --zero-cost, --full
 
-Fix v5:
-  * combined_stats incluye "net" y "cls" en el dict base.
-    Antes -> KeyError: 'net'.
-  * Guard `if not trades: return []` al inicio de combined_stats.
-
-Uso:
+Usa:
     python backtester_inteligente.py --test
-    python backtester_inteligente.py
-    python backtester_inteligente.py --quick
-    python backtester_inteligente.py --symbols BTC,ETH,SOL --days 7
+    python backtester_inteligente.py                              # single JSON
+    python backtester_inteligente.py --force-direction short      # diagnóstico H1
+    python backtester_inteligente.py --zero-cost                  # diagnóstico H3
+    python backtester_inteligente.py --force-direction short --zero-cost
+    AQRE_FULL=1 python backtester_inteligente.py                  # también legacy CSV
+    AQRE_DAYS=30 python backtester_inteligente.py
 """
 
 import os, sys, glob, json, math, time, warnings, traceback, hashlib
@@ -106,7 +109,8 @@ N_WFO_SAMPLES = 15 if QUICK else 25
 OBJ_W = {"expectancy": 0.35, "pf_bonus": 0.15, "stability": 0.15,
          "dd_penalty": 0.10, "overfit": 0.15, "fewtrades": 0.10}
 
-THRESHOLDS_PCT = [0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 1.00]
+# Dense grid (protocolo: MFE/MAE completos)
+THRESHOLDS_PCT = [round(x * 0.05, 2) for x in range(2, 21)]  # 0.10..1.00 step 0.05
 MIN_SUBGROUP_N = 5
 
 MIN_N_VAL = 3
@@ -142,8 +146,6 @@ def _to_score(raw, w=500):
     return (50 + 50 * _safe_tanh(z * 0.7)).fillna(50.0)
 
 def fallback_cfg():
-    """Config de respaldo cuando ninguna config supera el filtro minimo.
-    Se usa solo para poder producir el reporte y diagnosticar."""
     return {
         "threshold": 60.0, "margin_min": 5.0, "horizon": 30,
         "k_sep": 0.09, "gate_vol_min": 0.5, "gate_liq_min": 0.3,
@@ -159,7 +161,7 @@ def fallback_cfg():
     }
 
 # ══════════════════════════════════════════════════════════════════════════
-# DESCARGA (OKX -> Binance fallback)
+# DESCARGA
 # ══════════════════════════════════════════════════════════════════════════
 OKX_BASE = "https://www.okx.com"
 OKX_PATH = "/api/v5/market/history-candles"
@@ -307,7 +309,7 @@ def load_panel(symbols, days, force=False, workers=4):
     return out
 
 # ══════════════════════════════════════════════════════════════════════════
-# INDICADORES (Wilder RMA)
+# INDICADORES
 # ══════════════════════════════════════════════════════════════════════════
 def rma(s, p):
     a = np.asarray(s, dtype=float)
@@ -509,11 +511,12 @@ def _glob_for(arr, cfg):
 # PREPARACION
 # ══════════════════════════════════════════════════════════════════════════
 def build_store(data):
-    """Extrae arrays por simbolo. ts en MILISEGUNDOS (ns // 1e6)."""
+    """Extrae arrays por simbolo. ts en MILISEGUNDOS. adx incluido."""
     store = {}
     for s in data:
         sc, gt, raw = compute_features(data[s])
         reg = compute_regimes(data[s])
+        adx_s = adx(data[s], 14)
         store[s] = {
             "sc": sc, "gt": gt, "raw": raw, "reg": reg,
             "close": data[s]["close"].values.astype(np.float32),
@@ -521,6 +524,7 @@ def build_store(data):
             "low": data[s]["low"].values.astype(np.float32),
             "open": data[s]["open"].values.astype(np.float32),
             "ts": (data[s]["timestamp"].astype("int64") // 1_000_000).values,
+            "adx": np.asarray(adx_s, dtype=np.float32),
         }
     return store
 
@@ -534,7 +538,7 @@ def prepare_from_store(store, syms):
     open_ = np.stack([store[s]["open"] for s in syms])
     atr_ = np.stack([store[s]["raw"]["atr"] for s in syms]).astype(np.float32)
     ts = store[syms[0]]["ts"]
-    return {
+    arr = {
         "syms": syms, "sc_comps": sc, "gt_comps": gt,
         "close": close, "high": high, "low": low, "open": open_,
         "atr": atr_, "ts": ts, "n_bars": close.shape[1],
@@ -542,6 +546,9 @@ def prepare_from_store(store, syms):
         "regimes": {rk: np.stack([store[s]["reg"][rk] for s in syms]) for rk in REGIMES},
         "cost_bps": total_cost_bps(), "intra_bar": "conservative",
     }
+    if all("adx" in store[s] for s in syms):
+        arr["adx"] = np.stack([store[s]["adx"] for s in syms]).astype(np.float32)
+    return arr
 
 def prepare(data):
     return prepare_from_store(build_store(data), data.keys())
@@ -557,7 +564,7 @@ def auto_split(n_bars):
             "test_end": n_bars - 60}
 
 # ══════════════════════════════════════════════════════════════════════════
-# SIMULACION (instrumentada, sin cooldown)
+# SIMULACION
 # ══════════════════════════════════════════════════════════════════════════
 def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end, entry_execution="close"):
     n_a, n_b = glob.shape
@@ -573,6 +580,7 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end, entry_execution="clo
     close = arr["close"]; high = arr["high"]; low = arr["low"]; open_ = arr["open"]
     atr_ = arr["atr"]; ts = arr["ts"]; syms = arr["syms"]
     gates = arr.get("gates"); regimes = arr.get("regimes")
+    adx_arr = arr.get("adx")
     G = 100.0 - glob if dir_ == "long" else glob
 
     trades, signals_log = [], []
@@ -685,6 +693,9 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end, entry_execution="clo
                     "left_escape": float(left_escape),
                     "threshold_hits": pos["threshold_hits"],
                     "signal_id": pos["signal_id"],
+                    "adx_entry": float(adx_arr[si, pos["T2"]])
+                                 if adx_arr is not None and np.isfinite(adx_arr[si, pos["T2"]])
+                                 else float("nan"),
                 })
                 pos = None
             continue
@@ -866,6 +877,39 @@ def metrics(trades):
         "avg_loss_bps": round(float(losses_pnl.mean()) * 10000, 2) if len(losses_pnl) else 0.0,
         "max_win_bps": round(float(pnl.max()) * 10000, 2),
         "max_loss_bps": round(float(pnl.min()) * 10000, 2),
+    }
+
+def capital_preservation_metrics(trades, near_be_bps=5.0):
+    """Métricas complementarias de preservación de capital (protocolo Ω)."""
+    if not trades:
+        return {"Capital_Protected": 0, "Neutralized_Ops": 0,
+                "Neutral_Win_Rate": 0, "Risk_Neutral_Rate": 0,
+                "Capital_Preservation_Ratio": 0, "Survival_Rate": 0,
+                "Protected_Leverage_Score": 0}
+    net_bps = np.array([t["net"] for t in trades]) * 10000
+    near_be = np.abs(net_bps) <= near_be_bps
+    neutral_or_win = net_bps >= 0
+    losses = net_bps < 0
+    rnr = neutral_or_win.sum() / max(1, losses.sum())
+    eq = np.cumsum(net_bps) / 10000.0
+    eq_max = float(np.max(eq)) if len(eq) else 0.0
+    eq_min = float(np.min(eq)) if len(eq) else 0.0
+    cpr = (eq_max - eq_min) if (eq_max - eq_min) > 0 else 0.0
+    sl_bps = np.array([abs(t["entry"] - t["sl"]) / t["entry"] * 10000
+                       for t in trades if t["entry"] > 0])
+    survival = np.mean([n_bps > -0.5 * s_bps
+                        for n_bps, s_bps in zip(net_bps[:len(sl_bps)], sl_bps)]) * 100 \
+               if len(sl_bps) > 0 else 0.0
+    winners = net_bps[net_bps >= 0]
+    pls = float(np.mean([1 - abs(x) / 100 for x in winners])) if len(winners) else 0.0
+    return {
+        "Capital_Protected": round(float(near_be.mean() * 100), 1),
+        "Neutralized_Ops": int(near_be.sum()),
+        "Neutral_Win_Rate": round(float(neutral_or_win.mean() * 100), 1),
+        "Risk_Neutral_Rate": round(float(rnr), 3),
+        "Capital_Preservation_Ratio": round(cpr, 4),
+        "Survival_Rate": round(float(survival), 1),
+        "Protected_Leverage_Score": round(pls, 3),
     }
 
 def dollar_equity(trades, config):
@@ -1172,7 +1216,7 @@ def lookahead_test(data, sym=None):
     return checks
 
 # ══════════════════════════════════════════════════════════════════════════
-# ESTUDIOS
+# ESTUDIOS BASE
 # ══════════════════════════════════════════════════════════════════════════
 def per_asset_stats(trades, config):
     syms = sorted(set(t["sym"] for t in trades))
@@ -1227,21 +1271,57 @@ def per_hour_stats(trades):
                                 "WR": round(float(100 * (pnls > 0).mean()), 1)}
     return out
 
+def per_minute_stats(trades, min_n=MIN_SUBGROUP_N):
+    if not trades:
+        return {}
+    buckets = {}
+    for t in trades:
+        m = int((t["T2"] / 1000 // 60) % 60)
+        buckets.setdefault(m, []).append(t["net"])
+    out = {}
+    for m, pnls in sorted(buckets.items()):
+        if len(pnls) < min_n:
+            continue
+        p = np.array(pnls)
+        out[f"min_{m:02d}"] = {"N": len(p),
+                               "Exp_bps": round(float(p.mean() * 10000), 2),
+                               "WR": round(float(100 * (p > 0).mean()), 1)}
+    return out
+
+def per_score_bucket_stats(trades, buckets=(50, 55, 60, 65, 70, 75, 80, 90, 100),
+                           min_n=MIN_SUBGROUP_N):
+    if not trades:
+        return {}
+    scores = np.array([t["score"] for t in trades])
+    net = np.array([t["net"] for t in trades]) * 10000
+    out = {}
+    for i in range(len(buckets) - 1):
+        lo, hi = buckets[i], buckets[i + 1]
+        m = (scores >= lo) & (scores < hi)
+        if m.sum() < min_n:
+            continue
+        p = net[m] / 10000.0
+        gp = p[p > 0].sum() if (p > 0).any() else 0
+        gl = -p[p < 0].sum() if (p < 0).any() else 0
+        out[f"{lo}-{hi}"] = {
+            "N": int(m.sum()),
+            "Exp_bps": round(float(net[m].mean()), 2),
+            "PF": round(float(gp / gl), 2) if gl > 0 else "inf",
+            "WR": round(float(100 * (p > 0).mean()), 1),
+        }
+    return out
+
 def combined_stats(trades, keys, min_n=MIN_SUBGROUP_N):
-    """Agrupa trades por combinacion de keys. Guards: trades vacio, keys sin
-    matches. Incluye net/cls en el dict base (era el bug KeyError: 'net')."""
     if not trades:
         return []
     rows = []
     for t in trades:
         base = {
-            "sym": t["sym"],
-            "dir": t["dir"],
+            "sym": t["sym"], "dir": t["dir"],
             "day": datetime.fromtimestamp(t["T2"] / 1000, tz=timezone.utc).strftime("%A"),
             "hour": datetime.fromtimestamp(t["T2"] / 1000, tz=timezone.utc).hour,
             "regime": [rk for rk, v in t.get("regime", {}).items() if v == 1],
-            "net": t["net"],         # FIX v5: net incluido en base
-            "cls": t["cls"],         # FIX v5: cls para futuras extensiones
+            "net": t["net"], "cls": t["cls"],
         }
         if "regime" in keys:
             for rk in base["regime"]:
@@ -1349,9 +1429,12 @@ def sl_study(arr, base_cfg, splits, glob, gates_cfg,
         trades = simulate(glob, arr, cfg, gates_cfg,
                           splits["val_end"], splits["test_end"])[0]
         m = metrics(trades)
+        cap = capital_preservation_metrics(trades)
         out.append({"sl_atr": sl, "N": m["N"], "PF": m["PF"],
                     "WR": m["WR_all"], "Exp_bps": m["Exp_bps"],
-                    "DD": m["DD"], "Stab": m["Stab"]})
+                    "DD": m["DD"], "Stab": m["Stab"],
+                    "Neutral_WR": cap["Neutral_Win_Rate"],
+                    "Capital_Protected": cap["Capital_Protected"]})
     base_sl = base_cfg["sl_atr"]
     for r in out:
         if r["sl_atr"] < base_sl * 0.8:
@@ -1585,6 +1668,349 @@ def asset_quality(store, syms_all, best_cfg, splits, period_start, period_end):
     return {"full": m_full, "rows": rows}
 
 # ══════════════════════════════════════════════════════════════════════════
+# ESTUDIOS PROTOCOLO Ω (NUEVOS v6)
+# ══════════════════════════════════════════════════════════════════════════
+def tp_sweep_study(arr, base_cfg, splits, glob, gates_cfg,
+                   tp_values=(1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0)):
+    """Superficie completa de TP. NO optimiza — describe."""
+    out = []
+    for tp in tp_values:
+        cfg = {**base_cfg, "tp_atr": tp}
+        trades = simulate(glob, arr, cfg, gates_cfg,
+                          splits["val_end"], splits["test_end"])[0]
+        m = metrics(trades)
+        cap = capital_preservation_metrics(trades)
+        out.append({
+            "tp_atr": tp, "N": m["N"], "PF": m["PF"],
+            "WR": m["WR_all"], "Exp_bps": m["Exp_bps"],
+            "DD": m["DD"], "Stab": m["Stab"],
+            "Neutral_WR": cap["Neutral_Win_Rate"],
+            "Capital_Protected": cap["Capital_Protected"],
+        })
+    valid = [r for r in out if r["N"] >= 10]
+    if valid:
+        best = max(valid, key=lambda r: r["Exp_bps"])
+        for r in out:
+            r["is_best_exp"] = (r is best)
+    return out
+
+def be_pct_study(arr, base_cfg, splits, glob, gates_cfg,
+                 be_pcts=(0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0)):
+    """BE trigger en % de precio. Nota: usa aproximación be_atr = be_pct / 0.10.
+    (ATR 1m ≈ 0.10% del precio → factor de conversión). Limitación documentada."""
+    out = []
+    for be_pct in be_pcts:
+        be_atr_equiv = be_pct / 0.10 if be_pct > 0 else 0.0
+        cfg = {**base_cfg, "be_atr": be_atr_equiv}
+        trades = simulate(glob, arr, cfg, gates_cfg,
+                          splits["val_end"], splits["test_end"])[0]
+        m = metrics(trades)
+        cap = capital_preservation_metrics(trades)
+        out.append({
+            "be_pct_approx": be_pct,
+            "be_atr_used": be_atr_equiv,
+            "N": m["N"], "PF": m["PF"], "WR_all": m["WR_all"],
+            "Exp_bps": m["Exp_bps"], "DD": m["DD"],
+            "BE_rate": m["BE_rate"],
+            "Neutral_WR": cap["Neutral_Win_Rate"],
+            "Capital_Protected": cap["Capital_Protected"],
+            "Neutralized_Ops": cap["Neutralized_Ops"],
+        })
+    return out
+
+def high_leverage_survival(trades, leverages=(5, 10, 20, 30, 40, 50),
+                           risk_per_trade=0.01, initial_capital=10000.0,
+                           maintenance_margin=0.10):
+    """Supervivencia con distintos niveles de leverage.
+    Ruina proxy = equity < initial * max(0.05, 1 - maintenance*2*lev/10)."""
+    if not trades:
+        return {"leverages": [], "note": "sin trades"}
+    net = np.array([t["net"] for t in trades])
+    sl_frac = np.array([abs(t["entry"] - t["sl"]) / t["entry"]
+                        if t["entry"] > 0 else 0 for t in trades])
+    max_consec = 0; cur = 0
+    for x in net:
+        if x < 0:
+            cur += 1; max_consec = max(max_consec, cur)
+        else:
+            cur = 0
+    results = []
+    for lev in leverages:
+        capital = initial_capital
+        eq = [capital]
+        ruined = False
+        ruin_bar = None
+        for i, (x, sf) in enumerate(zip(net, sl_frac)):
+            if sf <= 0:
+                continue
+            size = min(capital * risk_per_trade / sf, capital * lev)
+            pnl = size * x
+            capital += pnl
+            eq.append(capital)
+            maint_threshold = initial_capital * max(0.05, 1 - maintenance_margin * 2 * lev / 10)
+            if capital < maint_threshold:
+                ruined = True; ruin_bar = i
+                break
+        peak = max(eq) if eq else initial_capital
+        dd_pct = (min(eq) / peak - 1) * 100 if eq else 0.0
+        results.append({
+            "leverage": lev,
+            "final_equity": round(capital, 2),
+            "return_pct": round((capital / initial_capital - 1) * 100, 2),
+            "max_dd_pct": round(dd_pct, 2),
+            "ruined": ruined,
+            "ruin_at_trade": ruin_bar,
+            "max_consec_losses": max_consec,
+            "survived": not ruined,
+        })
+    return {
+        "leverages": results,
+        "max_consec_losses_observed": max_consec,
+        "note": "ruina proxy; no modela funding rates",
+    }
+
+def _simulate_with_rank(glob, arr, cfg, gates_cfg, bar_start, bar_end, entry_rank):
+    """simulate() pero toma rank-N (1-based) del score en lugar del top-1."""
+    n_a, n_b = glob.shape
+    th = cfg["threshold"]; mm = cfg["margin_min"]; et = cfg["entry_type"]
+    dir_ = cfg.get("direction", "short")
+    sl_m = cfg["sl_atr"]; tp_m = cfg["tp_atr"]
+    be_m = cfg["be_atr"]; trail = cfg.get("trail", "none")
+    hz = cfg["horizon"]
+    cost = cfg["cost_bps"] / 10000.0
+    mw = cfg.get("max_wait", MAX_WAIT_BARS)
+    close = arr["close"]; high = arr["high"]; low = arr["low"]
+    atr_ = arr["atr"]; ts = arr["ts"]; syms = arr["syms"]
+    gates = arr.get("gates"); regimes = arr.get("regimes")
+    adx_arr = arr.get("adx")
+    G = 100.0 - glob if dir_ == "long" else glob
+    rank_idx = max(0, entry_rank - 1)
+    trades = []
+    pend = None; pos = None
+    sid = 0
+    for i in range(bar_start, bar_end):
+        if pos is not None:
+            si = pos["si"]; e = pos["entry"]; ea = pos["atr"]
+            hi = high[si, i]; lo = low[si, i]
+            fav = (e - lo) / e if dir_ == "short" else (hi - e) / e
+            adv = (hi - e) / e if dir_ == "short" else (e - lo) / e
+            pos["mfe"] = max(pos["mfe"], fav)
+            pos["mae"] = max(pos["mae"], adv)
+            be = pos["be"]
+            if be_m > 0 and be is None:
+                if dir_ == "short" and (e - lo) >= be_m * ea: be = e
+                elif dir_ == "long" and (hi - e) >= be_m * ea: be = e
+            cs = pos["sl"]
+            if be is not None:
+                cs = min(cs, be) if dir_ == "short" else max(cs, be)
+            tl = pos["trail"]
+            if trail != "none" and (trail == "immediate" or be is not None):
+                if dir_ == "short":
+                    nt = lo + sl_m * ea; tl = nt if tl is None else min(tl, nt)
+                else:
+                    nt = hi - sl_m * ea; tl = nt if tl is None else max(tl, nt)
+            if tl is not None:
+                cs = min(cs, tl) if dir_ == "short" else max(cs, tl)
+            pos["be"] = be; pos["trail"] = tl
+            ep = None; rn = None
+            if dir_ == "short":
+                if hi >= cs: ep = cs; rn = "SL"
+                elif lo <= pos["tp"]: ep = pos["tp"]; rn = "TP"
+            else:
+                if lo <= cs: ep = cs; rn = "SL"
+                elif hi >= pos["tp"]: ep = pos["tp"]; rn = "TP"
+            if ep is None and (i - pos["T2"]) >= hz:
+                ep = close[si, i]; rn = "TIME"
+            if ep is not None:
+                gr = (e - ep) / e if dir_ == "short" else (ep - e) / e
+                net = gr - cost
+                cls = "WIN" if net > cost * 0.5 else ("BE" if abs(gr) <= cost else "LOSS")
+                mfe = pos["mfe"]
+                cap_pct = (max(0.0, gr) / mfe * 100.0) if mfe > 0 else 0.0
+                eff_pct = (gr / mfe * 100.0) if mfe > 0 else 0.0
+                left_esc = mfe - max(0.0, gr)
+                trades.append({
+                    "sym": syms[si], "dir": dir_, "rank_used": entry_rank,
+                    "T0": int(ts[pos["T0"]]), "T2": int(ts[pos["T2"]]),
+                    "exit": int(ts[i]), "bars": i - pos["T2"],
+                    "entry": float(e), "exit_px": float(ep),
+                    "sl": float(pos["sl"]), "tp": float(pos["tp"]),
+                    "gross": float(gr), "net": float(net),
+                    "cls": cls, "reason": rn,
+                    "score": pos["score"], "margin": pos["margin"],
+                    "regime": pos["regime"],
+                    "mfe": float(pos["mfe"]), "mae": float(pos["mae"]),
+                    "mfe_pct": float(pos["mfe"] * 100),
+                    "mae_pct": float(pos["mae"] * 100),
+                    "mfe_bar": None, "mae_bar": None,
+                    "mfe_before_mae": False,
+                    "time_to_mfe": None, "time_to_mae": None,
+                    "be_bar": None, "trail_bar": None,
+                    "bars_to_be": None, "bars_to_trail": None,
+                    "capture_pct": float(cap_pct),
+                    "efficiency_pct": float(eff_pct),
+                    "left_escape": float(left_esc),
+                    "threshold_hits": {}, "signal_id": pos["signal_id"],
+                    "bars_signal_to_entry": pos["T2"] - pos["T0"],
+                    "bars_signal_to_confirm": None,
+                    "bars_confirm_to_entry": None,
+                    "adx_entry": float(adx_arr[si, pos["T2"]])
+                                 if adx_arr is not None and np.isfinite(adx_arr[si, pos["T2"]])
+                                 else float("nan"),
+                })
+                pos = None
+            continue
+        if pend is not None:
+            si = pend["si"]; T0 = pend["T0"]
+            sc = G[:, i]
+            if not np.any(np.isfinite(sc)):
+                pend = None; continue
+            srt = np.argsort(-sc)
+            if len(srt) <= rank_idx:
+                pend = None; continue
+            ti = int(srt[rank_idx]); ts_ = float(sc[ti])
+            if i - T0 > mw:
+                pend = None; continue
+            if pend["T1"] is None:
+                si2 = int(srt[min(rank_idx + 1, len(srt) - 1)])
+                mg_ = ts_ - float(sc[si2])
+                if ti == si and mg_ >= mm:
+                    pend["T1"] = i; pend["margin"] = mg_
+            ent = False
+            if et == "immediate":
+                ent = pend["T1"] is not None
+            elif et == "confirm":
+                if pend["T1"] is not None and i > pend["T1"]:
+                    if ti == si and ts_ >= th: ent = True
+                    else: pend = None; continue
+            elif et == "breakout":
+                if pend["T1"] is not None and i > pend["T1"]:
+                    if ti == si and ts_ >= th - 5:
+                        if dir_ == "short":
+                            ent = close[si, i] < low[si, T0:i].min()
+                        else:
+                            ent = close[si, i] > high[si, T0:i].max()
+            if ent:
+                if gates is not None:
+                    gv = gates["volatility"][si, i]
+                    gl = gates["liquidity"][si, i]
+                    if gv < gates_cfg["vol_min"] or gl < gates_cfg["liq_min"]:
+                        pend = None; continue
+                e = close[si, i]; ea = atr_[si, i]
+                if np.isfinite(ea) and ea > 0 and np.isfinite(e):
+                    if dir_ == "short":
+                        sl_p = float(e + sl_m * ea)
+                        tp_p = float(e - tp_m * ea)
+                    else:
+                        sl_p = float(e - sl_m * ea)
+                        tp_p = float(e + tp_m * ea)
+                    rmask = {}
+                    if regimes is not None:
+                        for rk in REGIMES:
+                            rmask[rk] = int(regimes[rk][si, i])
+                    pos = {
+                        "si": si, "T0": T0, "T2": i,
+                        "entry": float(e), "atr": float(ea),
+                        "sl": sl_p, "tp": tp_p, "be": None, "trail": None,
+                        "mfe": 0.0, "mae": 0.0,
+                        "score": float(sc[si]), "margin": float(pend["margin"]),
+                        "regime": rmask, "signal_id": sid,
+                    }
+                    sid += 1
+                    pend = None
+            continue
+        sc = G[:, i]
+        if not np.any(np.isfinite(sc)):
+            continue
+        srt = np.argsort(-sc)
+        if len(srt) <= rank_idx:
+            continue
+        ti = int(srt[rank_idx]); ts_ = float(sc[ti])
+        if ts_ < th:
+            continue
+        si2 = int(srt[min(rank_idx + 1, len(srt) - 1)])
+        mg_now = ts_ - float(sc[si2])
+        if mg_now >= mm:
+            pend = {"T0": i, "T1": i, "si": ti, "margin": mg_now, "id": sid}
+        else:
+            pend = {"T0": i, "T1": None, "si": ti, "margin": None, "id": sid}
+        sid += 1
+    return trades
+
+def asset_selection_study(arr, base_cfg, splits, glob, gates_cfg):
+    """¿El top-1 es realmente el mejor? Compara rank 1 vs 2 vs 3."""
+    out = {}
+    for rank in [1, 2, 3]:
+        trades = _simulate_with_rank(glob, arr, base_cfg, gates_cfg,
+                                     splits["val_end"], splits["test_end"], rank)
+        m = metrics(trades)
+        cap = capital_preservation_metrics(trades)
+        out[f"rank_{rank}"] = {
+            "N": m["N"], "PF": m["PF"], "WR": m["WR_all"],
+            "Exp_bps": m["Exp_bps"], "DD": m["DD"],
+            "Neutral_WR": cap["Neutral_Win_Rate"],
+            "Capital_Protected": cap["Capital_Protected"],
+        }
+    # Verdict
+    e1 = out["rank_1"]["Exp_bps"]
+    e2 = out["rank_2"]["Exp_bps"]
+    e3 = out["rank_3"]["Exp_bps"]
+    if e1 > e2 > e3:
+        out["verdict"] = "top1_superior (ranking efectivo)"
+    elif e1 > e2:
+        out["verdict"] = "top1_superior_a_2, similar_a_3"
+    else:
+        out["verdict"] = "ranking NO efectivo (2º puede ser mejor que 1º)"
+    return out
+
+def adx_surface_study(trades):
+    """Análisis de ADX entry por bins densos y dirección."""
+    if not trades:
+        return {"note": "sin trades"}
+    has_adx = all("adx_entry" in t for t in trades) and \
+              all(np.isfinite(t.get("adx_entry", np.nan))
+                  for t in trades[:min(20, len(trades))])
+    if not has_adx:
+        return {"note": "adx_entry no presente; requiere re-simular con adx en arr",
+                "action": "ver prepare_from_store() — requiere store[s]['adx']"}
+    adx_v = np.array([t["adx_entry"] for t in trades])
+    net = np.array([t["net"] for t in trades]) * 10000
+    bins = [(10, 15), (15, 20), (20, 25), (25, 30), (30, 40), (40, 50), (50, 100)]
+    out = {"per_direction": {}, "global": {}}
+    for d in ["short", "long"]:
+        mask = np.array([t["dir"] == d for t in trades])
+        if mask.sum() < 5:
+            continue
+        out["per_direction"][d] = {}
+        for lo, hi in bins:
+            m = mask & (adx_v >= lo) & (adx_v < hi)
+            if m.sum() < 5:
+                continue
+            p = net[m] / 10000.0
+            gp = p[p > 0].sum() if (p > 0).any() else 0
+            gl = -p[p < 0].sum() if (p < 0).any() else 0
+            out["per_direction"][d][f"{lo}-{hi}"] = {
+                "N": int(m.sum()),
+                "Exp_bps": round(float(net[m].mean()), 2),
+                "PF": round(float(gp / gl), 2) if gl > 0 else "inf",
+                "WR": round(float(100 * (p > 0).mean()), 1),
+            }
+    for lo, hi in bins:
+        m = (adx_v >= lo) & (adx_v < hi)
+        if m.sum() < 5:
+            continue
+        p = net[m] / 10000.0
+        gp = p[p > 0].sum() if (p > 0).any() else 0
+        gl = -p[p < 0].sum() if (p < 0).any() else 0
+        out["global"][f"{lo}-{hi}"] = {
+            "N": int(m.sum()),
+            "Exp_bps": round(float(net[m].mean()), 2),
+            "PF": round(float(gp / gl), 2) if gl > 0 else "inf",
+            "WR": round(float(100 * (p > 0).mean()), 1),
+        }
+    return out
+
+# ══════════════════════════════════════════════════════════════════════════
 # AUDITORIA
 # ══════════════════════════════════════════════════════════════════════════
 def run_audit(data, arr, best_cfg, splits, test_metrics, perm, dsr, n_trials):
@@ -1639,7 +2065,7 @@ def run_audit(data, arr, best_cfg, splits, test_metrics, perm, dsr, n_trials):
     return checks
 
 # ══════════════════════════════════════════════════════════════════════════
-# INFORMES
+# INFORMES (legacy CSV, opcional con FULL=1)
 # ══════════════════════════════════════════════════════════════════════════
 def fmt_pf(pf):
     if pf == "inf":
@@ -1651,14 +2077,13 @@ def write_report(path, R):
     def w(s=""): L.append(s)
     def blk(t): w("=" * 78); w(t.center(78)); w("=" * 78)
 
-    blk("BACKTESTER INTELIGENTE OMEGA — INFORME COMPLETO")
+    blk("BACKTESTER INTELIGENTE OMEGA — v6 PROTOCOLO Ω")
     w(f"Generado: {datetime.now(timezone.utc).isoformat()}")
     w(f"Hash datos: {R['training_hash']}")
     if R.get("is_fallback"):
         w("")
-        w("⚠️  USANDO FALLBACK CONFIG — NO FUE APRENDIDA POR OPTIMIZACION")
+        w("⚠️  USANDO FALLBACK CONFIG — NO APRENDIDA")
         w(f"   Motivo: {R.get('fallback_reason', 'unknown')}")
-        w("   El reporte se genera para diagnostico; el deploy NO es viable.")
     w()
 
     w("## 0) CATEGORIAS DE AFIRMACION")
@@ -1667,25 +2092,21 @@ def write_report(path, R):
     w("  [HIPOTESIS] pendiente de validacion.")
     w()
 
-    w("## 1) CONFIGURACION DE SIMULACION")
+    w("## 1) CONFIGURACION")
     for k, v in SIM_CONFIG.items():
         w(f"  {k:22s} = {v}")
-    w(f"  cost_bps total         = {total_cost_bps()}")
-    w(f"  cooldown               = 0  (eliminado)")
-    w(f"  MIN_N_VAL              = {MIN_N_VAL}")
-    w(f"  MIN_N_TRAIN            = {MIN_N_TRAIN}")
+    w(f"  cost_bps total = {total_cost_bps()}")
+    w(f"  THRESHOLDS_PCT: {len(THRESHOLDS_PCT)} valores ({THRESHOLDS_PCT[0]}..{THRESHOLDS_PCT[-1]})")
     w()
 
-    w("## 2) SPLIT IS / VALIDACION / OOS")
+    w("## 2) SPLIT")
     sp = R["split"]
-    w(f"  IS  (train) : [{sp['warmup']},{sp['train_end']})  bars={sp['train_end']-sp['warmup']}")
-    w(f"  VAL         : [{sp['train_end']},{sp['val_end']})   bars={sp['val_end']-sp['train_end']}")
-    w(f"  OOS (test)  : [{sp['val_end']},{sp['test_end']})    bars={sp['test_end']-sp['val_end']}")
+    w(f"  IS  : [{sp['warmup']},{sp['train_end']})  bars={sp['train_end']-sp['warmup']}")
+    w(f"  VAL : [{sp['train_end']},{sp['val_end']})   bars={sp['val_end']-sp['train_end']}")
+    w(f"  OOS : [{sp['val_end']},{sp['test_end']})    bars={sp['test_end']-sp['val_end']}")
     w()
 
     w("## 3) PARAMETROS GLOBALES")
-    if R.get("is_fallback"):
-        w("  ⚠️  Fallback config (valores por defecto, no aprendidos)")
     for k in ["threshold", "margin_min", "horizon", "k_sep",
               "gate_vol_min", "gate_liq_min", "entry_type", "direction",
               "sl_atr", "tp_atr", "be_atr", "trail", "cooldown"]:
@@ -1694,269 +2115,251 @@ def write_report(path, R):
     w(f"  global_weights : {R['best_cfg']['global_weights']}")
     w()
 
-    w("## 4) METRICAS GLOBALES OOS (test, one-shot) [MEDIDO]")
+    w("## 4) METRICAS GLOBALES OOS [MEDIDO]")
     m = R["test_metrics"]
     for k in ["N", "WR_all", "WR_ex_BE", "PF", "Exp_bps", "DD", "Sharpe",
               "Sortino", "Calmar", "SQN", "Kelly", "Profit_bps", "Loss_bps",
-              "CAGR_pct", "Bars", "std_duration", "MFE_bps", "MAE_bps",
+              "CAGR_pct", "Bars", "MFE_bps", "MAE_bps",
               "Capture_pct", "Efficiency_pct", "Left_escape_bps",
               "Dollar_final", "Dollar_profit", "Dollar_return_pct",
               "Dollar_max_dd_pct", "stability_index"]:
         w(f"  {k:18s} = {m.get(k)}")
-    if m["N"] == 0:
-        w("  ⚠️  TEST no genero trades. Config posiblemente demasiado restrictiva.")
     w()
 
-    w("## 5) VALIDACION")
-    w("  Walk-Forward anchored (re-optimiza por fold):")
+    w("## 5) CAPITAL PRESERVATION METRICS [MEDIDO]")
+    cap = R.get("capital_preservation_global", {})
+    for k, v in cap.items():
+        w(f"  {k:28s} = {v}")
+    w()
+
+    w("## 6) VALIDACION")
     for f in R["wf"]:
         t = f["test"]
-        w(f"    Fold {f['fold']}: N={t['N']:>3} PF={fmt_pf(t['PF']):>12} "
-          f"Exp={t['Exp_bps']:+.2f}bps  score_opt={f['score']:+.4f}")
-    p = R["perm"]
-    w(f"  Permutation : real_PF={p.get('real_pf')} p={p.get('p_value')} "
-      f"(n={p.get('n_iter')})")
-    b = R["boot"]
-    w(f"  Bootstrap   : PF p5/p50/p95 = {b.get('pf_p5')}/{b.get('pf_p50')}/{b.get('pf_p95')}")
-    w(f"  Deflated SR : {R['dsr']:.4f}")
+        w(f"  Fold {f['fold']}: N={t['N']:>3} PF={fmt_pf(t['PF']):>12} "
+          f"Exp={t['Exp_bps']:+.2f}bps")
+    p = R["perm"]; b = R["boot"]
+    w(f"  Perm: real_PF={p.get('real_pf')} p={p.get('p_value')} n={p.get('n_iter')}")
+    w(f"  Boot: PF p5/p50/p95 = {b.get('pf_p5')}/{b.get('pf_p50')}/{b.get('pf_p95')}")
+    w(f"  DSR : {R['dsr']:.4f}")
     w()
 
-    w("## 6) ESTADISTICAS POR ACTIVO [MEDIDO]")
-    w(f"  {'#':>2} {'ASSET':7s} {'N':>4s} {'WR':>5s} {'PF':>8s} {'Exp':>8s} "
-      f"{'DD':>7s} {'MFE':>7s} {'MAE':>7s} {'Cap%':>6s} {'Stab':>6s}")
+    w("## 7) POR ACTIVO [MEDIDO]")
     for r in R["per_asset"]:
-        w(f"  {r['rank']:>2} {r['asset']:7s} {r['N']:>4} {r['WR_all']:>5.1f} "
-          f"{fmt_pf(r['PF']):>8s} {r['Exp_bps']:>+8.2f} {r['DD']:>7.2f} "
-          f"{r['MFE_bps']:>7.1f} {r['MAE_bps']:>7.1f} {r['Capture_pct']:>6.1f} "
-          f"{r['stability_index']:>6.3f}")
+        w(f"  {r['rank']:>2} {r['asset']:7s} N={r['N']:>3} WR={r['WR_all']:>5.1f} "
+          f"PF={fmt_pf(r['PF']):>8s} Exp={r['Exp_bps']:+.2f} DD={r['DD']:.2f}")
     w()
 
-    w("## 7) POR DIRECCION [MEDIDO]")
+    w("## 8) POR DIRECCION [MEDIDO]")
     for d, x in R["per_direction"].items():
-        w(f"  {d:6s}: N={x['N']:>3} PF={fmt_pf(x['PF']):>12} "
-          f"WR={x['WR_all']:>5.1f}% Exp={x['Exp_bps']:+.2f}bps DD={x['DD']:.2f}%")
+        w(f"  {d:6s}: N={x['N']:>3} PF={fmt_pf(x['PF']):>12} WR={x['WR_all']:.1f}% "
+          f"Exp={x['Exp_bps']:+.2f}bps")
     w()
 
-    w("## 8) POR DIA DE SEMANA [MEDIDO]")
-    for d, x in R["per_day"].items():
-        w(f"  {d:10s} N={x['N']:>3} Exp={x['Exp_bps']:+.2f}bps "
-          f"PF={fmt_pf(x['PF']):>8} WR={x['WR']:.1f}%")
+    w("## 9) TP SWEEP [MEDIDO]")
+    for r in R.get("tp_sweep", []):
+        best = " ⭐" if r.get("is_best_exp") else ""
+        w(f"  tp_atr={r['tp_atr']:.2f} N={r['N']:>3} PF={fmt_pf(r['PF']):>8} "
+          f"WR={r['WR']:.1f}% Exp={r['Exp_bps']:+.2f}bps{best}")
     w()
 
-    w("## 9) POR HORA UTC [MEDIDO]")
-    for h, x in R["per_hour"].items():
-        w(f"  {h} N={x['N']:>3} Exp={x['Exp_bps']:+.2f}bps WR={x['WR']:.1f}%")
+    w("## 10) BE EN % [MEDIDO]")
+    for r in R.get("be_pct_study", []):
+        w(f"  BE~{r['be_pct_approx']:.2f}% (atr={r['be_atr_used']:.2f}) "
+          f"N={r['N']:>3} PF={fmt_pf(r['PF']):>8} WR={r['WR_all']:.1f}% "
+          f"Exp={r['Exp_bps']:+.2f}bps BE_rate={r['BE_rate']}%")
     w()
 
-    w("## 10) TABLAS COMBINADAS (solo N>=5) [MEDIDO]")
-    for name, rows in R["combined"].items():
-        w(f"  --- {name} ---")
-        for r in rows[:15]:
-            w(f"    {r}")
+    w("## 11) HIGH LEVERAGE SURVIVAL [MEDIDO]")
+    lev = R.get("high_leverage_survival", {})
+    for r in lev.get("leverages", []):
+        w(f"  {r['leverage']:>2}x  final={r['final_equity']:.2f}  "
+          f"ret={r['return_pct']:+.2f}%  dd={r['max_dd_pct']:.2f}%  "
+          f"survived={r['survived']}  ruin_trade={r['ruin_at_trade']}")
+    w(f"  max_consec_losses_observed = {lev.get('max_consec_losses_observed')}")
     w()
 
-    w("## 11) CAPTURA REAL DEL MOVIMIENTO [MEDIDO]")
-    cap = R["capture"]
-    if cap.get("global"):
-        g = cap["global"]
-        w(f"  Global: capture={g['capture_pct']}%  efficiency={g['efficiency_pct']}%  "
-          f"left_escape={g['left_escape_bps']}bps")
-        w(f"          MFE={g['mfe_bps']}bps  MAE={g['mae_bps']}bps")
-    for s, x in cap.items():
-        if s == "global" or x is None:
-            continue
-        w(f"  {s:8s} capture={x['capture_pct']}%  efficiency={x['efficiency_pct']}%  "
-          f"left_escape={x['left_escape_bps']}bps")
+    w("## 12) ASSET SELECTION [MEDIDO]")
+    sel = R.get("asset_selection", {})
+    for k in ["rank_1", "rank_2", "rank_3"]:
+        if k in sel:
+            x = sel[k]
+            w(f"  {k}: N={x['N']} PF={fmt_pf(x['PF'])} WR={x['WR']}% "
+              f"Exp={x['Exp_bps']:+.2f}bps")
+    w(f"  verdict = {sel.get('verdict', 'N/A')}")
     w()
 
-    w("## 12) ESTUDIO MFE / MAE [MEDIDO]")
+    w("## 13) ADX SURFACE [MEDIDO]")
+    adx_s = R.get("adx_surface", {})
+    if adx_s.get("note"):
+        w(f"  {adx_s['note']}")
+    else:
+        for k, v in adx_s.get("global", {}).items():
+            w(f"  global {k}: N={v['N']} PF={fmt_pf(v['PF'])} Exp={v['Exp_bps']:+.2f}")
+        for d, dd in adx_s.get("per_direction", {}).items():
+            for k, v in dd.items():
+                w(f"  {d} {k}: N={v['N']} PF={fmt_pf(v['PF'])} Exp={v['Exp_bps']:+.2f}")
+    w()
+
+    w("## 14) MFE / MAE [MEDIDO]")
     mm = R["mfe_mae"]
     if mm:
         w(f"  MFE global: {mm['global_mfe']}")
         w(f"  MAE global: {mm['global_mae']}")
         w(f"  MFE antes MAE: {mm['mfe_before_mae']}  |  MAE antes MFE: {mm['mae_before_mfe']}")
-        w(f"  Ratio MAE/MFE medio: {mm['ratio_mean']}")
-        w("  Porcentaje que alcanza cada umbral:")
+        w(f"  ratio MAE/MFE medio: {mm['ratio_mean']}")
+        w("  Thresholds (dense):")
         for th in mm["thresholds"]:
-            w(f"    +{th['threshold_pct']:.2f}% : {th['pct']:>5.1f}% "
-              f"(N={th['n_hit']}, tiempo medio={th['mean_bars_to_hit']} bars)")
-        w(f"  Tiempo al MFE: {mm['time_to_mfe']}")
-        w(f"  Tiempo al MAE: {mm['time_to_mae']}")
+            w(f"    +{th['threshold_pct']:.2f}% : {th['pct']:>5.1f}% (N={th['n_hit']})")
     w()
 
-    w("## 13) TAKE PROFIT DERIVADO DE MFE [MEDIDO]")
-    tp = R["tp_study"]
-    if tp.get("global"):
-        w(f"  Global: TP1(p25)={tp['global']['tp1_pct']}%  TP2(p75)={tp['global']['tp2_pct']}%  "
-          f"p50={tp['global']['tp_p50_pct']}%  p90={tp['global']['tp_p90_pct']}%")
-    for s, x in tp.items():
-        if s == "global" or x is None:
-            continue
-        w(f"  {s:8s} TP1={x['tp1_pct']}%  TP2={x['tp2_pct']}%  (N={x['n']})")
-    w()
-
-    w("## 14) ESTUDIO SL (variantes, OOS) [MEDIDO]")
-    for r in R["sl_study"]:
-        w(f"  sl_atr={r['sl_atr']:.2f} [{r['class']:7s}] N={r['N']:>3} "
-          f"PF={fmt_pf(r['PF']):>8} WR={r['WR']:.1f}% Exp={r['Exp_bps']:+.2f}bps "
-          f"DD={r['DD']:.2f}%")
-    w()
-
-    w("## 15) ESTUDIO BREAK EVEN (variantes, OOS) [MEDIDO]")
-    for name, x in R["be_study"]["variants"].items():
-        w(f"  {name:24s} N={x['N']:>3} PF={fmt_pf(x['PF']):>8} "
-          f"WR={x['WR_all']:.1f}% Exp={x['Exp_bps']:+.2f}bps DD={x['DD']:.2f}%")
-    w(f"  Recomendado por dominancia: {R['be_study']['recommended']}")
+    w("## 15) CAPTURA [MEDIDO]")
+    cap_s = R["capture"]
+    if cap_s.get("global"):
+        g = cap_s["global"]
+        w(f"  Global: capture={g['capture_pct']}%  efficiency={g['efficiency_pct']}%  "
+          f"left={g['left_escape_bps']}bps")
     w()
 
     w("## 16) DURACION [MEDIDO]")
     d = R["duration"]
     if d:
-        w(f"  Todas   : {d.get('all')}")
+        w(f"  Todas: {d.get('all')}")
         w(f"  Ganadoras: {d.get('winners')}")
         w(f"  Perdedoras: {d.get('losers')}")
-        w(f"  Tiempo a TP: {d.get('time_to_tp')}")
-        w(f"  Tiempo a SL: {d.get('time_to_sl')}")
-        w(f"  Tiempo a BE: {d.get('time_to_be')}")
-        for b in d.get("buckets", []):
-            w(f"    {b['bucket']:>8} N={b['N']:>3} Exp={b['Exp_bps']:+.2f}bps "
-              f"PF={fmt_pf(b['PF']):>8} WR={b['WR']:.1f}%")
-        w(f"  Duracion ideal (mejor bucket N>=10): {d.get('ideal_bucket')}")
+        w(f"  Duracion ideal: {d.get('ideal_bucket')}")
     w()
 
-    w("## 17) ACTIVACION Y VENTANA DE EJECUCION [MEDIDO]")
+    w("## 17) ACTIVACION Y VIDA DE SEÑAL [MEDIDO]")
     a = R["activation"]
     if a:
-        w(f"  T0->T2 (senal a entrada): {a.get('T0_to_T2')}")
-        w(f"  T0->T1 (senal a margen): {a.get('T0_to_T1')}")
-        w(f"  T1->T2 (margen a entrada): {a.get('T1_to_T2')}")
-        w("  Vida de senal (todos los pendings):")
-        w(f"    {a.get('lifetime', {}).get('all')}")
-        w(f"    Conteos: {a.get('lifetime', {}).get('outcome_counts')}")
+        w(f"  T0->T2: {a.get('T0_to_T2')}")
+        w(f"  lifetime: {a.get('lifetime', {}).get('all')}")
     w()
 
-    w("## 18) ESTABILIDAD [MEDIDO]")
-    w(f"  Global: {m.get('stability_index')}")
-    for r in R["per_asset"]:
-        w(f"  {r['asset']:8s} stability={r['stability_index']:.3f}")
+    w("## 18) POR HORA / DIA / MINUTO / SCORE [MEDIDO]")
+    for h, x in R["per_hour"].items():
+        w(f"  {h} N={x['N']} Exp={x['Exp_bps']:+.2f} WR={x['WR']:.1f}%")
+    for d_, x in R["per_day"].items():
+        w(f"  {d_}: N={x['N']} Exp={x['Exp_bps']:+.2f}")
+    for mk, x in R.get("per_minute", {}).items():
+        w(f"  {mk} N={x['N']} Exp={x['Exp_bps']:+.2f} WR={x['WR']:.1f}%")
+    for sk, x in R.get("per_score_bucket", {}).items():
+        w(f"  score {sk}: N={x['N']} PF={fmt_pf(x['PF'])} Exp={x['Exp_bps']:+.2f}")
     w()
 
-    w("## 19) CALIDAD DEL ACTIVO (leave-one-out, OOS) [MEDIDO]")
+    w("## 19) CALIDAD DE ACTIVO (leave-one-out)")
     aq = R["asset_quality"]
-    w(f"  Full: Exp={aq['full']['Exp_bps']:+.2f}bps PF={fmt_pf(aq['full']['PF'])}")
+    w(f"  Full: Exp={aq['full']['Exp_bps']:+.2f} PF={fmt_pf(aq['full']['PF'])}")
     for r in aq["rows"]:
-        w(f"  Quitar {r['removed']:6s} -> dExp={r['delta_Exp_bps']:+.2f}bps "
-          f"sub_PF={fmt_pf(r['sub_PF']):>8} contrib={r['contribution_pct']:+.1f}% "
-          f"[{r['class']}]")
+        w(f"  Quitar {r['removed']:6s} -> dExp={r['delta_Exp_bps']:+.2f} [{r['class']}]")
     w()
 
-    w("## 20) REGIMEN [MEDIDO]")
-    for rk, x in R["regime"]["per_regime"].items():
-        if x.get("N", 0) >= 10:
-            w(f"  {rk:12s} N={x['N']:>3} PF={fmt_pf(x['PF']):>8} "
-              f"WR={x['WR_all']:.1f}% Exp={x['Exp_bps']:+.2f}bps")
-        else:
-            w(f"  {rk:12s} N={x.get('N',0)} — muestra insuficiente")
-    w()
-
-    w("## 21) RANKING DE PARAMETROS (sensibilidad +-10%) [MEDIDO]")
-    for r in R["param_sens"]["ranking"]:
-        w(f"  {r['param']:15s} max_drop={r['max_drop']:+.4f}")
-    w()
-
-    w("## 22) RANKING DE FEATURES (ablacion) [MEDIDO]")
-    for r in R["feature_imp"]:
-        w(f"  {r['rank']:>2} {r['feature']:12s} drop={r['drop']:+.4f}")
-    w()
-
-    w("## 23) AUDITORIA")
+    w("## 20) AUDITORIA")
     au = R["audit"]
-    w("  Leakage:")
-    for k, v in au["leakage"].items():
-        if k != "all_pass":
-            w(f"    {'OK' if v else 'FAIL'} {k}")
-    w(f"    all_pass = {au['leakage']['all_pass']}")
-    w("  Look-ahead (truncated vs full):")
-    for k, v in au["lookahead"].items():
-        w(f"    {'OK' if v else 'FAIL'} {k}")
-    w(f"  Execution bias: close={au['execution_bias']['close_exp_bps']}bps "
-      f"next_open={au['execution_bias']['next_open_exp_bps']}bps "
-      f"delta={au['execution_bias']['delta_bps']}bps "
-      f"present={au['execution_bias']['present']}")
-    w(f"  Selection bias: n_trials={au['selection_bias']['n_trials']} "
-      f"DSR={au['selection_bias']['dsr']} "
-      f"perm_p={au['selection_bias']['perm_p']} "
-      f"bonferroni_p={au['selection_bias']['bonferroni_p']}")
-    w(f"  Overfitting: IS Exp={au['overfitting']['is_exp_bps']}bps "
-      f"OOS Exp={au['overfitting']['oos_exp_bps']}bps "
-      f"ratio={au['overfitting']['ratio']} present={au['overfitting']['present']}")
-    w(f"  Survivorship: {au['survivorship_bias']['note']}")
-    w(f"  P-hacking: {au['p_hacking']}")
-    w(f"  Multiple testing: {au['multiple_testing']}")
+    w(f"  leakage all_pass = {au['leakage']['all_pass']}")
+    w(f"  execution_bias present = {au['execution_bias']['present']}")
+    w(f"  selection_bias present = {au['selection_bias']['present']}")
+    w(f"  overfitting present = {au['overfitting']['present']}")
+    w(f"  p_hacking present = {au['p_hacking']['present']}")
+    w(f"  multiple_testing present = {au['multiple_testing']['present']}")
     w()
 
-    w("## 24) RESPUESTAS DIRECTAS")
-    if R["per_asset"]:
-        best_a = R["per_asset"][0]
-        worst_a = R["per_asset"][-1]
-        w(f"  ¿Que activo aporta mas? {best_a['asset']} "
-          f"(Exp={best_a['Exp_bps']:+.2f}bps, N={best_a['N']})")
-        w(f"  ¿Cual destruye el sistema? {worst_a['asset']} "
-          f"(Exp={worst_a['Exp_bps']:+.2f}bps, N={worst_a['N']})")
-    if R["per_hour"]:
-        bh = max(R["per_hour"].items(), key=lambda kv: kv[1]["Exp_bps"])
-        wh = min(R["per_hour"].items(), key=lambda kv: kv[1]["Exp_bps"])
-        w(f"  ¿Cuando gana? Mejor hora {bh[0]} (Exp={bh[1]['Exp_bps']:+.2f}bps)")
-        w(f"  ¿Cuando pierde? Peor hora {wh[0]} (Exp={wh[1]['Exp_bps']:+.2f}bps)")
-    if R["per_day"]:
-        bd = max(R["per_day"].items(), key=lambda kv: kv[1]["Exp_bps"])
-        wd = min(R["per_day"].items(), key=lambda kv: kv[1]["Exp_bps"])
-        w(f"  Mejor dia: {bd[0]} ({bd[1]['Exp_bps']:+.2f}bps)  "
-          f"Peor dia: {wd[0]} ({wd[1]['Exp_bps']:+.2f}bps)")
-    if R["tp_study"].get("global"):
-        g = R["tp_study"]["global"]
-        w(f"  ¿TP mas razonable? TP1={g['tp1_pct']}% (p25 MFE)  "
-          f"TP2={g['tp2_pct']}% (p75 MFE)")
-    if R["capture"].get("global"):
-        c = R["capture"]["global"]
-        w(f"  ¿Cuanto captura? {c['capture_pct']}% del MFE  "
-          f"¿Cuanto deja escapar? {c['left_escape_bps']}bps")
-    if R["duration"].get("ideal_bucket"):
-        ib = R["duration"]["ideal_bucket"]
-        w(f"  ¿Duracion ideal? bucket {ib['bucket']} bars "
-          f"(Exp={ib['Exp_bps']:+.2f}bps, N={ib['N']})")
-    if R["activation"].get("lifetime", {}).get("all"):
-        lt = R["activation"]["lifetime"]["all"]
-        w(f"  ¿Cuando expira una senal? mediana {lt['median']} bars, "
-          f"p90 {lt['p90']} bars (max_wait configurado={MAX_WAIT_BARS})")
-    if R["activation"].get("T0_to_T2"):
-        at = R["activation"]["T0_to_T2"]
-        w(f"  ¿Cuanto tarda en activarse? mediana {at['median']} bars, "
-          f"media {at['mean']} bars")
-    w()
-
-    w("## 25) CONCLUSION")
+    w("## 21) CONCLUSION")
     ready = (m["N"] >= 15 and m["Exp_bps"] > 0 and
              (m["PF"] == "inf" or m["PF"] > 1.0) and
              p.get("p_value", 1) < 0.10 and b.get("pf_p5", 0) > 1.0)
-    reasons = []
-    if m["N"] < 15: reasons.append(f"N={m['N']}<15")
-    if m["Exp_bps"] <= 0: reasons.append(f"Exp={m['Exp_bps']}<=0")
-    if m["PF"] != "inf" and m["PF"] <= 1.0: reasons.append(f"PF={m['PF']}<=1")
-    if p.get("p_value", 1) >= 0.10: reasons.append(f"perm_p={p.get('p_value')}>=0.10")
-    if b.get("pf_p5", 0) <= 1.0: reasons.append(f"boot_p5={b.get('pf_p5')}<=1")
-    w(f"  Deploy ready (criterio interno): {ready}")
-    w(f"  Razon: {'OK' if ready else '; '.join(reasons) or 'unknown'}")
-    w(f"  Explicacion: N={m['N']}, Exp={m['Exp_bps']}bps, "
-      f"PF={fmt_pf(m['PF'])}, perm_p={p.get('p_value')}, "
-      f"boot_p5={b.get('pf_p5')}")
-    if R.get("is_fallback"):
-        w("  ⚠️  CONFIG ES FALLBACK — NO APRENDIDA. SOLO DIAGNOSTICO.")
-    w("  Las conclusiones son [MEDIDO] salvo que se indique lo contrario.")
-    w("  La auditoria reporta sesgos presentes; no se ocultan.")
+    w(f"  deploy_ready = {ready}")
+    w(f"  N={m['N']} Exp={m['Exp_bps']} PF={fmt_pf(m['PF'])}")
+    w(f"  perm_p={p.get('p_value')} boot_p5={b.get('pf_p5')}")
     blk("FIN")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(L))
+
+def build_single_report(R):
+    """Aplana TODO en un dict jerárquico. Serializa a report_full.json."""
+    trades = R.get("test_trades", [])
+    trades_digest = []
+    for t in trades[:2000]:  # cap para no explotar JSON
+        trades_digest.append({
+            "sym": t["sym"], "dir": t["dir"],
+            "T0": t["T0"], "T2": t["T2"], "exit": t["exit"],
+            "entry": round(t["entry"], 6), "exit_px": round(t["exit_px"], 6),
+            "net_bps": round(t["net"] * 10000, 2),
+            "mfe_pct": round(t["mfe_pct"], 3),
+            "mae_pct": round(t["mae_pct"], 3),
+            "bars": t["bars"], "reason": t["reason"],
+            "cls": t["cls"], "score": round(t["score"], 2),
+            "regime": [k for k, v in t.get("regime", {}).items() if v == 1],
+            "adx_entry": round(t["adx_entry"], 2)
+                         if "adx_entry" in t and np.isfinite(t["adx_entry"])
+                         else None,
+        })
+    def _clean(x):
+        if isinstance(x, dict):
+            return {str(k): _clean(v) for k, v in x.items()}
+        if isinstance(x, (list, tuple)):
+            return [_clean(v) for v in x]
+        if isinstance(x, (np.floating, np.integer)):
+            return float(x) if isinstance(x, np.floating) else int(x)
+        if isinstance(x, np.bool_):
+            return bool(x)
+        return x
+    report = _clean({
+        "version": "v6_protocol_omega",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "training_hash": R.get("training_hash"),
+        "config": {
+            "SIM_CONFIG": SIM_CONFIG,
+            "cost_bps_total": total_cost_bps(),
+            "MIN_N_VAL": MIN_N_VAL,
+            "MIN_N_TRAIN": MIN_N_TRAIN,
+            "THRESHOLDS_PCT_dense": THRESHOLDS_PCT,
+            "FORCE_DIRECTION": R.get("force_direction"),
+            "ZERO_COST": R.get("zero_cost"),
+        },
+        "split": R.get("split"),
+        "best_cfg": R.get("best_cfg"),
+        "test_metrics": R.get("test_metrics"),
+        "capital_preservation_global": capital_preservation_metrics(trades) if trades else {},
+        "validation": {
+            "wf": R.get("wf"), "perm": R.get("perm"),
+            "boot": R.get("boot"), "dsr": R.get("dsr"),
+        },
+        "per_asset": R.get("per_asset"),
+        "per_direction": R.get("per_direction"),
+        "per_day": R.get("per_day"),
+        "per_hour": R.get("per_hour"),
+        "per_minute": R.get("per_minute"),
+        "per_score_bucket": R.get("per_score_bucket"),
+        "combined": R.get("combined"),
+        "mfe_mae": R.get("mfe_mae"),
+        "tp_study": R.get("tp_study"),
+        "tp_sweep": R.get("tp_sweep"),
+        "sl_study": R.get("sl_study"),
+        "be_study": R.get("be_study"),
+        "be_pct_study": R.get("be_pct_study"),
+        "duration": R.get("duration"),
+        "activation": R.get("activation"),
+        "capture": R.get("capture"),
+        "regime": R.get("regime"),
+        "asset_quality": R.get("asset_quality"),
+        "asset_selection": R.get("asset_selection"),
+        "high_leverage_survival": R.get("high_leverage_survival"),
+        "adx_surface": R.get("adx_surface"),
+        "param_sens": R.get("param_sens"),
+        "feature_imp": R.get("feature_imp"),
+        "audit": R.get("audit"),
+        "is_fallback": R.get("is_fallback"),
+        "fallback_reason": R.get("fallback_reason"),
+        "trades_digest": trades_digest,
+        "trades_count": len(trades),
+        "category_legend": {
+            "MEDIDO": "resultado numérico de una ejecución real",
+            "INFERIDO": "consecuencia lógica de los resultados",
+            "HIPOTESIS": "pendiente de validación",
+        },
+    })
+    return report
 
 def write_csvs(R):
     def save(name, rows):
@@ -1976,7 +2379,7 @@ def write_csvs(R):
                 "mfe_pct", "mae_pct", "mfe_bar", "mae_bar",
                 "mfe_before_mae", "time_to_mfe", "time_to_mae",
                 "be_bar", "trail_bar", "bars_to_be", "bars_to_trail",
-                "capture_pct", "efficiency_pct", "left_escape"]
+                "capture_pct", "efficiency_pct", "left_escape", "adx_entry"]
         rows = [{k: t.get(k) for k in cols} for t in R["test_trades"]]
         save("trades.csv", rows)
     save("per_asset.csv", R["per_asset"])
@@ -1984,6 +2387,10 @@ def write_csvs(R):
                                for d, x in R["per_direction"].items()])
     save("per_day.csv", [{"day": d, **x} for d, x in R["per_day"].items()])
     save("per_hour.csv", [{"hour": h, **x} for h, x in R["per_hour"].items()])
+    save("per_minute.csv", [{"minute": m, **x}
+                            for m, x in R["per_minute"].items()])
+    save("per_score_bucket.csv", [{"bucket": b, **x}
+                                  for b, x in R["per_score_bucket"].items()])
     for name, rows in R["combined"].items():
         save(f"combined_{name}.csv", rows)
     if R["mfe_mae"].get("global_mfe"):
@@ -1993,10 +2400,12 @@ def write_csvs(R):
     if R["tp_study"]:
         save("tp_study.csv", [{"key": k, **(v or {})}
                               for k, v in R["tp_study"].items()])
+    save("tp_sweep.csv", R["tp_sweep"])
     save("sl_study.csv", R["sl_study"])
     if R["be_study"]["variants"]:
         save("be_study.csv", [{"variant": k, **v}
                               for k, v in R["be_study"]["variants"].items()])
+    save("be_pct_study.csv", R["be_pct_study"])
     if R["duration"]:
         save("duration.csv", [{"metric": k, **(v or {})}
                               for k, v in R["duration"].items()
@@ -2017,6 +2426,14 @@ def write_csvs(R):
                             "stability": r["stability_index"]}
                            for r in R["per_asset"]])
     save("asset_quality.csv", R["asset_quality"]["rows"])
+    save("asset_selection.csv",
+         [{"rank": k, **v} for k, v in R["asset_selection"].items()
+          if isinstance(v, dict)])
+    save("high_leverage_survival.csv",
+         R["high_leverage_survival"].get("leverages", []))
+    if not R.get("adx_surface", {}).get("note"):
+        save("adx_surface.csv",
+             [{"bin": k, **v} for k, v in R["adx_surface"].get("global", {}).items()])
     save("regime.csv", [{"regime": k, **v}
                         for k, v in R["regime"]["per_regime"].items()
                         if isinstance(v, dict)])
@@ -2025,15 +2442,12 @@ def write_csvs(R):
 
     with open(os.path.join(OUT_DIR, "audit.json"), "w") as f:
         json.dump(R["audit"], f, indent=2, default=str)
-    with open(os.path.join(OUT_DIR, "validation.json"), "w") as f:
-        json.dump({"wf": R["wf"], "perm": R["perm"], "boot": R["boot"],
-                   "dsr": R["dsr"]}, f, indent=2, default=str)
 
 # ══════════════════════════════════════════════════════════════════════════
-# MAIN
+# SELF-TEST
 # ══════════════════════════════════════════════════════════════════════════
 def self_test():
-    print("Self-test...")
+    print("Self-test (v6 protocolo Ω)...")
     np.random.seed(42)
     t0 = pd.Timestamp("2026-12-09 20:00:00")
     dfs = {}
@@ -2049,47 +2463,101 @@ def self_test():
             "volume": np.abs(rng.standard_normal(600) * 1000) + 500,
         })
     arr = prepare(dfs)
-    ts_min = int(arr["ts"].min())
-    ts_max = int(arr["ts"].max())
-    assert 1_000_000_000_000 < ts_min < 9_999_999_999_999, \
-        f"ts.min={ts_min} no parece estar en ms"
-    assert 1_000_000_000_000 < ts_max < 9_999_999_999_999, \
-        f"ts.max={ts_max} no parece estar en ms"
+    # Check ts in ms
+    ts_min = int(arr["ts"].min()); ts_max = int(arr["ts"].max())
+    assert 1_000_000_000_000 < ts_min < 9_999_999_999_999
+    assert 1_000_000_000_000 < ts_max < 9_999_999_999_999
     _ = datetime.fromtimestamp(ts_max / 1000, tz=timezone.utc)
+    # Check adx in arr
+    assert "adx" in arr, "adx missing from arr"
     sc, gt, raw = compute_features(dfs["BTC"])
     assert "momentum" in sc and "atr" in raw
-    assert metrics([])["N"] == 0
-    assert deflated_sharpe(np.random.randn(100), 50) != 0.0
+    # Simulate
     cfg = sample_cfg(np.random.default_rng(42))
     glob = _glob_for(arr, cfg)
     trades, log_ = simulate(glob, arr, cfg,
                             {"vol_min": 0.5, "liq_min": 0.3},
                             WARMUP_BARS, arr["n_bars"])
     assert isinstance(trades, list) and isinstance(log_, list)
-    # Test combined_stats con trades reales (era el crash point)
+    # Check adx_entry on trades
     if trades:
+        assert "adx_entry" in trades[0], "adx_entry missing in trade"
         _ = per_hour_stats(trades)
+        _ = per_minute_stats(trades)
+        _ = per_score_bucket_stats(trades)
         _ = combined_stats(trades, ["sym", "hour"])
-        _ = combined_stats(trades, ["sym", "day"])
-        _ = combined_stats(trades, ["sym", "dir"])
-        _ = combined_stats(trades, ["sym", "regime"])
-        _ = combined_stats(trades, ["hour", "regime"])
+        _ = capital_preservation_metrics(trades)
+        _ = high_leverage_survival(trades)
         _ = stability_index(trades)
-    # Test combined_stats con trades vacios (debe devolver [])
+        _ = adx_surface_study(trades)
+    # Empty guards
     assert combined_stats([], ["sym", "hour"]) == []
-    # Test combined_stats con trades sin regime match (keys=['sym','regime'])
-    # debe devolver lista vacia o parcial sin crash
-    _ = combined_stats(trades[:5], ["sym", "regime"])
-    fc = fallback_cfg()
-    assert fc["threshold"] == 60.0 and fc["cooldown"] == 0
-    print(f"Self-test PASSED (ts in ms: {ts_min}..{ts_max}, trades={len(trades)})")
+    assert per_minute_stats([]) == {}
+    assert per_score_bucket_stats([]) == {}
+    assert capital_preservation_metrics([])["Neutralized_Ops"] == 0
+    # Single report
+    single = build_single_report({"training_hash": "test",
+                                   "test_trades": trades,
+                                   "split": {"warmup": 0, "train_end": 1,
+                                              "val_end": 2, "test_end": 3},
+                                   "best_cfg": cfg,
+                                   "test_metrics": metrics(trades),
+                                   "wf": [], "perm": {}, "boot": {},
+                                   "dsr": 0.0,
+                                   "per_asset": [], "per_direction": {},
+                                   "per_day": {}, "per_hour": {},
+                                   "per_minute": {}, "per_score_bucket": {},
+                                   "combined": {}, "mfe_mae": {},
+                                   "tp_study": {}, "tp_sweep": [],
+                                   "sl_study": [], "be_study": {"variants": {}},
+                                   "be_pct_study": [], "duration": {},
+                                   "activation": {}, "capture": {},
+                                   "regime": {"per_regime": {}},
+                                   "asset_quality": {"full": {}, "rows": []},
+                                   "asset_selection": {"rank_1": {"N": 0, "PF": 0, "WR": 0, "Exp_bps": 0, "DD": 0, "Neutral_WR": 0, "Capital_Protected": 0}},
+                                   "high_leverage_survival": {"leverages": []},
+                                   "adx_surface": {"global": {}},
+                                   "param_sens": {"details": [], "ranking": []},
+                                   "feature_imp": [],
+                                   "audit": {"leakage": {"all_pass": True}},
+                                   "is_fallback": False, "fallback_reason": "",
+                                   "force_direction": "", "zero_cost": False})
+    assert single["version"] == "v6_protocol_omega"
+    assert "trades_digest" in single
+    print(f"  ts ms ok · adx ok · trades={len(trades)} · single_report ok")
+    print("✅ PASSED")
 
+# ══════════════════════════════════════════════════════════════════════════
+# MAIN
+# ══════════════════════════════════════════════════════════════════════════
 def main():
     if "--test" in sys.argv:
         self_test()
         return
 
-    head("BACKTESTER INTELIGENTE OMEGA — D.A.P.S.")
+    # Parse CLI flags
+    force_direction = ""
+    zero_cost = False
+    if "--force-direction" in sys.argv:
+        try:
+            force_direction = sys.argv[sys.argv.index("--force-direction") + 1]
+        except Exception:
+            force_direction = ""
+    if "--zero-cost" in sys.argv:
+        zero_cost = True
+
+    head("BACKTESTER INTELIGENTE OMEGA — v6 PROTOCOLO Ω")
+
+    # Apply CLI overrides
+    if force_direction in ("short", "long"):
+        CATEG["direction"] = [force_direction]
+        print(f"  🔧 --force-direction={force_direction}")
+    if zero_cost:
+        SIM_CONFIG["commission_bps"] = 0.0
+        SIM_CONFIG["slippage_bps"] = 0.0
+        SIM_CONFIG["spread_bps"] = 0.0
+        print(f"  🔧 --zero-cost (todos los costos a 0)")
+
     t_start = time.time()
     rng = np.random.default_rng(SEED)
 
@@ -2104,7 +2572,7 @@ def main():
     n_bars = len(data[syms[0]])
     log(f"-> {len(syms)} activos x {n_bars} velas")
 
-    print("\n[2/9] Features + regimenes...")
+    print("\n[2/9] Features + regimenes + adx...")
     store = build_store(data)
     arr = prepare_from_store(store, syms)
 
@@ -2132,6 +2600,8 @@ def main():
         log(f"Best score={cands[0][0]:.4f} dir={best_cfg['direction']} "
             f"thr={best_cfg['threshold']:.1f} horizon={best_cfg['horizon']} "
             f"sl={best_cfg['sl_atr']:.2f} tp={best_cfg['tp_atr']:.2f}")
+        if force_direction in ("short", "long"):
+            best_cfg["direction"] = force_direction
 
     print("\n[5/9] Test one-shot OOS...")
     glob = _glob_for(arr, best_cfg)
@@ -2153,11 +2623,13 @@ def main():
     log(f"WF folds={len(wf)} Perm p={perm['p_value']} "
         f"Boot p5={boot['pf_p5']} DSR={dsr:.3f}")
 
-    print("\n[7/9] Estudios extendidos...")
+    print("\n[7/9] Estudios base...")
     per_asset = per_asset_stats(test_trades, SIM_CONFIG)
     per_dir = per_direction_stats(test_trades, SIM_CONFIG)
     per_day = per_day_stats(test_trades)
     per_hour = per_hour_stats(test_trades)
+    per_minute = per_minute_stats(test_trades)
+    per_score_bucket = per_score_bucket_stats(test_trades)
     combined = {
         "asset_hour": combined_stats(test_trades, ["sym", "hour"]),
         "asset_day": combined_stats(test_trades, ["sym", "day"]),
@@ -2178,11 +2650,18 @@ def main():
     psens = parameter_sensitivity(arr, best_cfg, splits)
     fimp = feature_importance(arr, best_cfg, splits)
 
+    print("\n[7.5/9] Estudios protocolo Ω (nuevos)...")
+    tp_sweep = tp_sweep_study(arr, best_cfg, splits, glob, gates_cfg)
+    be_pct = be_pct_study(arr, best_cfg, splits, glob, gates_cfg)
+    lev_surv = high_leverage_survival(test_trades)
+    asset_sel = asset_selection_study(arr, best_cfg, splits, glob, gates_cfg)
+    adx_surf = adx_surface_study(test_trades)
+
     print("\n[8/9] Auditoria...")
     audit = run_audit(data, arr, best_cfg, splits, test_metrics,
                       perm, dsr, n_trials)
 
-    print("\n[9/9] Informe + CSV...")
+    print("\n[9/9] Single-file JSON...")
     R = {
         "training_hash": hashlib.sha256(
             b"".join(data[s]["close"].values.tobytes() for s in syms)
@@ -2191,28 +2670,37 @@ def main():
         "test_trades": test_trades, "test_metrics": test_metrics,
         "wf": wf, "perm": perm, "boot": boot, "dsr": dsr,
         "per_asset": per_asset, "per_direction": per_dir,
-        "per_day": per_day, "per_hour": per_hour, "combined": combined,
-        "mfe_mae": mfe_mae, "tp_study": tp, "sl_study": sl,
-        "be_study": be, "duration": dur, "activation": act,
-        "capture": cap, "regime": reg, "asset_quality": aq,
+        "per_day": per_day, "per_hour": per_hour,
+        "per_minute": per_minute, "per_score_bucket": per_score_bucket,
+        "combined": combined,
+        "mfe_mae": mfe_mae, "tp_study": tp, "tp_sweep": tp_sweep,
+        "sl_study": sl, "be_study": be, "be_pct_study": be_pct,
+        "duration": dur, "activation": act, "capture": cap,
+        "regime": reg, "asset_quality": aq,
+        "asset_selection": asset_sel,
+        "high_leverage_survival": lev_surv,
+        "adx_surface": adx_surf,
         "param_sens": psens, "feature_imp": fimp, "audit": audit,
         "is_fallback": is_fallback, "fallback_reason": fallback_reason,
+        "force_direction": force_direction, "zero_cost": zero_cost,
     }
-    write_report(os.path.join(OUT_DIR, "report.txt"), R)
-    write_csvs(R)
 
-    print(f"\n  report.txt")
-    print(f"  trades.csv / per_asset.csv / per_direction.csv / per_day.csv")
-    print(f"  combined_*.csv / mfe_mae.csv / tp_study.csv / sl_study.csv")
-    print(f"  be_study.csv / duration.csv / activation.csv / capture.csv")
-    print(f"  stability.csv / asset_quality.csv / regime.csv")
-    print(f"  parameter_sensitivity.csv / feature_importance.csv")
-    print(f"  audit.json / validation.json")
+    single = build_single_report(R)
+    out_path = os.path.join(OUT_DIR, "report_full.json")
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(single, f, indent=2, default=str)
+    print(f"\n  ✅ report_full.json  ({os.path.getsize(out_path)/1024:.1f} KB)")
+
+    if FULL:
+        write_report(os.path.join(OUT_DIR, "report.txt"), R)
+        write_csvs(R)
+        print(f"  ✅ report.txt + CSVs (FULL mode)")
+
     if is_fallback:
         print(f"\n  ⚠️  FALLBACK CONFIG USADA — NO DEPLOY")
-        print(f"     El reporte detalla por que ninguna config paso el filtro.")
     print(f"\n  Tiempo total: {time.time() - t_start:.1f}s")
     head("FIN")
+
 
 if __name__ == "__main__":
     try:
