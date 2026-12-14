@@ -18,6 +18,9 @@ Cambios respecto al backtester original:
     spread, riesgo.
   * Informe completo + CSV por activo, direccion, dia, hora y combinadas.
 
+Fix v2:
+  * _safe_tanh preserva Series (AttributeError: ndarray.fillna).
+
 Uso:
     python backtester_inteligente.py --test
     python backtester_inteligente.py
@@ -58,7 +61,6 @@ SYMBOLS = [s.strip().upper() for s in os.environ.get(
     "AQRE_SYMBOLS", "BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC").split(",") if s.strip()]
 DAYS = int(os.environ.get("AQRE_DAYS", "7"))
 
-# Parametros de simulacion (configurables sin tocar el motor)
 SIM_CONFIG = {
     "initial_capital": 10000.0,
     "leverage": 1.0,
@@ -66,13 +68,9 @@ SIM_CONFIG = {
     "slippage_bps": 5.0,
     "spread_bps": 5.0,
     "risk_per_trade": 0.01,
-    # El motor original es single-position secuencial. Se conserva para no
-    # alterar la matematica. El scanner puede rankear varios; el backtester
-    # ejecuta el top-1 a la vez.
     "max_concurrent_positions": 1,
 }
 
-# Gestion base (NO se optimiza por defecto, segun el pliego)
 BASE_MANAGEMENT = {"sl_atr": 1.5, "tp_atr": 2.5, "be_atr": 1.0, "trail": "none"}
 OPTIMIZE_MANAGEMENT = False
 
@@ -81,7 +79,6 @@ WARMUP_BARS = 200
 MAX_WAIT_BARS = 20
 DEFAULT_COST_BPS = 20.0
 
-# Rangos de optimizacion (sin cooldown, sin gestion si OPTIMIZE_MANAGEMENT=False)
 PARAM_RANGES = {
     "threshold": (55.0, 90.0),
     "margin_min": (0.0, 20.0),
@@ -125,9 +122,14 @@ def total_cost_bps():
             + SIM_CONFIG["spread_bps"])
 
 def _safe_tanh(x, clip=10.0):
+    """tanh con clip previo. Preserva Series si el input es Series."""
+    is_series = isinstance(x, pd.Series)
     a = np.nan_to_num(np.asarray(x, dtype=np.float64), nan=0.0,
                       posinf=clip, neginf=-clip)
-    return np.tanh(np.clip(a, -clip, clip))
+    out = np.tanh(np.clip(a, -clip, clip))
+    if is_series:
+        return pd.Series(out, index=x.index)
+    return out
 
 def _to_score(raw, w=500):
     if isinstance(raw, np.ndarray):
@@ -234,7 +236,9 @@ def _normalize(df):
               .reset_index(drop=True))
 
 def load_candles(symbol, days, force=False):
-    cache_f = os.path.join(CACHE_DIR, f"{symbol}_{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.csv")
+    cache_f = os.path.join(
+        CACHE_DIR,
+        f"{symbol}_{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.csv")
     min_rows = max(500, days * 1440 // 2)
     if not force and os.path.exists(cache_f):
         try:
@@ -558,7 +562,6 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end, entry_execution="clo
         if pos is not None and i < pos["T2"]:
             continue
 
-        # ── Gestion de posicion ──
         if pos is not None:
             si = pos["si"]; e = pos["entry"]; ea = pos["atr"]
             hi = high[si, i]; lo = low[si, i]
@@ -666,7 +669,6 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end, entry_execution="clo
                 pos = None
             continue
 
-        # ── Pending ──
         if pend is not None:
             si = pend["si"]; T0 = pend["T0"]
             sc = G[:, i]
@@ -762,7 +764,6 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end, entry_execution="clo
                     pend = None
             continue
 
-        # ── Nueva senal (sin cooldown) ──
         sc = G[:, i]
         if not np.any(np.isfinite(sc)):
             continue
@@ -1229,15 +1230,14 @@ def combined_stats(trades, keys, min_n=MIN_SUBGROUP_N):
     df = pd.DataFrame(rows)
     if df.empty:
         return []
-    group_cols = keys
     out = []
-    for g, sub in df.groupby(group_cols):
+    for g, sub in df.groupby(keys):
         if len(sub) < min_n:
             continue
         pnl = sub["net"].values
         gp = pnl[pnl > 0].sum() if (pnl > 0).any() else 0.0
         gl = -pnl[pnl < 0].sum() if (pnl < 0).any() else 0.0
-        out.append({**{k: v for k, v in zip(group_cols, g if isinstance(g, tuple) else (g,))},
+        out.append({**{k: v for k, v in zip(keys, g if isinstance(g, tuple) else (g,))},
                     "N": len(sub),
                     "Exp_bps": round(float(pnl.mean() * 10000), 2),
                     "PF": round(float(gp / gl), 2) if gl > 0 else "inf",
@@ -1861,7 +1861,6 @@ def write_report(path, R):
     w()
 
     w("## 24) RESPUESTAS DIRECTAS")
-    # Best/worst asset
     if R["per_asset"]:
         best_a = R["per_asset"][0]
         worst_a = R["per_asset"][-1]
@@ -1869,7 +1868,6 @@ def write_report(path, R):
           f"(Exp={best_a['Exp_bps']:+.2f}bps, N={best_a['N']})")
         w(f"  ¿Cual destruye el sistema? {worst_a['asset']} "
           f"(Exp={worst_a['Exp_bps']:+.2f}bps, N={worst_a['N']})")
-    # Best/worst hour/day
     if R["per_hour"]:
         bh = max(R["per_hour"].items(), key=lambda kv: kv[1]["Exp_bps"])
         wh = min(R["per_hour"].items(), key=lambda kv: kv[1]["Exp_bps"])
@@ -1880,27 +1878,22 @@ def write_report(path, R):
         wd = min(R["per_day"].items(), key=lambda kv: kv[1]["Exp_bps"])
         w(f"  Mejor dia: {bd[0]} ({bd[1]['Exp_bps']:+.2f}bps)  "
           f"Peor dia: {wd[0]} ({wd[1]['Exp_bps']:+.2f}bps)")
-    # TP
     if R["tp_study"].get("global"):
         g = R["tp_study"]["global"]
         w(f"  ¿TP mas razonable? TP1={g['tp1_pct']}% (p25 MFE)  "
           f"TP2={g['tp2_pct']}% (p75 MFE)")
-    # Capture
     if R["capture"].get("global"):
         c = R["capture"]["global"]
         w(f"  ¿Cuanto captura? {c['capture_pct']}% del MFE  "
           f"¿Cuanto deja escapar? {c['left_escape_bps']}bps")
-    # Duration
     if R["duration"].get("ideal_bucket"):
         ib = R["duration"]["ideal_bucket"]
         w(f"  ¿Duracion ideal? bucket {ib['bucket']} bars "
           f"(Exp={ib['Exp_bps']:+.2f}bps, N={ib['N']})")
-    # Signal expiration
     if R["activation"].get("lifetime", {}).get("all"):
         lt = R["activation"]["lifetime"]["all"]
         w(f"  ¿Cuando expira una senal? mediana {lt['median']} bars, "
           f"p90 {lt['p90']} bars (max_wait configurado={MAX_WAIT_BARS})")
-    # Activation
     if R["activation"].get("T0_to_T2"):
         at = R["activation"]["T0_to_T2"]
         w(f"  ¿Cuanto tarda en activarse? mediana {at['median']} bars, "
@@ -1928,7 +1921,6 @@ def write_csvs(R):
         p = os.path.join(OUT_DIR, name)
         pd.DataFrame(rows).to_csv(p, index=False)
 
-    # trades
     if R["test_trades"]:
         cols = ["sym", "dir", "T0", "T1", "T2", "exit", "bars",
                 "bars_signal_to_entry", "bars_signal_to_confirm",
@@ -2006,10 +1998,10 @@ def self_test():
     assert deflated_sharpe(np.random.randn(100), 50) != 0.0
     cfg = sample_cfg(np.random.default_rng(42))
     glob = _glob_for(arr, cfg)
-    trades, log = simulate(glob, arr, cfg,
-                           {"vol_min": 0.5, "liq_min": 0.3},
-                           WARMUP_BARS, arr["n_bars"])
-    assert isinstance(trades, list) and isinstance(log, list)
+    trades, log_ = simulate(glob, arr, cfg,
+                            {"vol_min": 0.5, "liq_min": 0.3},
+                            WARMUP_BARS, arr["n_bars"])
+    assert isinstance(trades, list) and isinstance(log_, list)
     print("Self-test PASSED")
 
 def main():
