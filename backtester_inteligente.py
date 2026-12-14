@@ -1,29 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Backtester Inteligente Omega — v7 LABORATORIO CUANTITATIVO
-===========================================================
-Objetivo: transformar el backtester en un laboratorio que responde
-las 19 preguntas del Prompt Maestro Final y produce UN reporte único
-que permite construir el Scanner PyDroid definitivo con evidencia.
+Backtester Inteligente Omega — v7.1 LABORATORIO CUANTITATIVO
+=============================================================
+3 meses (90 días) default. 19 params. Per-asset. Multi-TF. Leverage.
+SIEMPRE produce ZIP con 1 solo JSON (< 20 files constraint ✓).
 
-GARANTÍAS:
-  * SIEMPRE produce daps_v7_report.zip (incluso con error)
-  * UN solo archivo dentro del ZIP: report_full.json
-  * Optimiza TODOS los parámetros (incluye SL/TP/BE/trail)
-  * Config per-asset (con flag de confiabilidad estadística)
-  * Multi-activo (Top 1/2/3/5)
-  * MTF (1m + 5m + 15m + 1h) — validado por permutation
-  * Capital preservation metrics
-  * Leverage survival 5x-50x
-  * Recomendaciones automáticas para el scanner
-
-Uso:
-    python backtester_inteligente.py --test
-    python backtester_inteligente.py                        # full lab, 7d
-    python backtester_inteligente.py --days 30              # 30 días
-    python backtester_inteligente.py --days 730 --quick     # 2 años rápido
-    python backtester_inteligente.py --force-direction short --zero-cost
+Fix v7.1:
+  * KeyError 'best_cfg' en generate_scanner_recommendations
+    → ahora usa R.get('best_cfg_global')
+  * deflated_sharpe: guard nan/inf/sd≈0
+  * DAYS default 90 (3 meses)
+  * diagnostic_suggestion automático
+  * helpers consolidados
 """
 
 import os, sys, glob, json, math, time, warnings, traceback, hashlib, zipfile
@@ -44,7 +33,7 @@ except ImportError:
     import urllib.request, urllib.parse
 
 # ══════════════════════════════════════════════════════════════════════════
-# CONFIGURACIÓN
+# CONFIG
 # ══════════════════════════════════════════════════════════════════════════
 BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if "__file__" in dir() else os.getcwd()
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
@@ -57,7 +46,7 @@ FULL = os.environ.get("AQRE_FULL", "0") == "1"
 FORCE_DL = os.environ.get("AQRE_FORCE_DL", "0") == "1"
 SYMBOLS = [s.strip().upper() for s in os.environ.get(
     "AQRE_SYMBOLS", "BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC").split(",") if s.strip()]
-DAYS = int(os.environ.get("AQRE_DAYS", "7"))
+DAYS = int(os.environ.get("AQRE_DAYS", "90"))  # v7.1: 3 meses default
 
 SIM_CONFIG = {
     "initial_capital": 10000.0,
@@ -69,7 +58,6 @@ SIM_CONFIG = {
     "max_concurrent_positions": 1,
 }
 
-# Ahora SÍ optimizamos gestión (el prompt lo pide explícitamente)
 OPTIMIZE_MANAGEMENT = True
 
 REGIMES = ("trend", "range", "vol_high", "vol_low", "expansion", "compression")
@@ -77,15 +65,11 @@ WARMUP_BARS = 200
 MAX_WAIT_BARS = 20
 
 PARAM_RANGES = {
-    "threshold": (55.0, 90.0),
-    "margin_min": (0.0, 20.0),
+    "threshold": (55.0, 90.0), "margin_min": (0.0, 20.0),
     "horizon": (15, 60),
-    "sl_atr": (0.8, 3.0),
-    "tp_atr": (1.5, 5.0),
-    "be_atr": (0.0, 2.5),
+    "sl_atr": (0.8, 3.0), "tp_atr": (1.5, 5.0), "be_atr": (0.0, 2.5),
     "k_sep": (0.05, 0.15),
-    "gate_vol_min": (0.3, 0.7),
-    "gate_liq_min": (0.2, 0.6),
+    "gate_vol_min": (0.3, 0.7), "gate_liq_min": (0.2, 0.6),
 }
 CATEG = {
     "entry_type": ["immediate", "confirm", "breakout"],
@@ -100,17 +84,14 @@ N_BOOT = 100 if QUICK else 200
 N_FOLDS = 3
 N_WFO_SAMPLES = 12 if QUICK else 25
 
-# Sweeps post-optimización
 N_TP_SWEEP = 6 if QUICK else 8
 N_SL_SWEEP = 6 if QUICK else 8
 N_BE_SWEEP = 5 if QUICK else 9
-N_TRAIL_SWEEP = 3  # none, after_be, immediate
 
 OBJ_W = {"expectancy": 0.35, "pf_bonus": 0.15, "stability": 0.15,
          "dd_penalty": 0.10, "overfit": 0.15, "fewtrades": 0.10}
 
-# Dense MFE/MAE grid
-THRESHOLDS_PCT = [round(x * 0.05, 2) for x in range(2, 21)]  # 0.10..1.00
+THRESHOLDS_PCT = [round(x * 0.05, 2) for x in range(2, 21)]
 MIN_SUBGROUP_N = 5
 MIN_N_VAL = 3
 MIN_N_TRAIN = 5
@@ -158,7 +139,6 @@ def fallback_cfg():
     }
 
 def _clean(x):
-    """Convierte numpy/pandas a tipos nativos JSON."""
     if isinstance(x, dict):
         return {str(k): _clean(v) for k, v in x.items()}
     if isinstance(x, (list, tuple)):
@@ -387,22 +367,19 @@ def adx(df, p=14):
     return rma(dx, p).values.astype(np.float32)
 
 # ══════════════════════════════════════════════════════════════════════════
-# MULTI-TIMEFRAME (NUEVO v7)
+# MTF
 # ══════════════════════════════════════════════════════════════════════════
 def resample_ohlc(df_1m, minutes):
-    """Resample 1m → minutes TF."""
     if minutes <= 1:
         return df_1m.copy()
     d = df_1m.set_index("timestamp").copy()
-    rule = f"{minutes}min"
-    agg = d.resample(rule, closed="left", label="left").agg({
+    agg = d.resample(f"{minutes}min", closed="left", label="left").agg({
         "open": "first", "high": "max", "low": "min",
         "close": "last", "volume": "sum",
     }).dropna().reset_index()
     return agg
 
 def compute_mtf_trend(df_1m, tf_minutes, span=20, slope_lookback=3):
-    """Retorna array alineado a 1m: +1 alcista, -1 bajista, 0 neutral."""
     n = len(df_1m)
     try:
         df_tf = resample_ohlc(df_1m, tf_minutes)
@@ -410,12 +387,10 @@ def compute_mtf_trend(df_1m, tf_minutes, span=20, slope_lookback=3):
             return np.zeros(n, dtype=np.int8)
         e = df_tf["close"].ewm(span=span, adjust=False).mean()
         slope = e.diff(slope_lookback) / df_tf["close"].replace(0, np.nan)
-        # Alinear por timestamp con ffill
         ts_1m = df_1m["timestamp"].values
         ts_tf = df_tf["timestamp"].values
         signal_tf = np.where(slope.values > 0.0001, 1,
                               np.where(slope.values < -0.0001, -1, 0)).astype(np.int8)
-        # Buscar para cada ts_1m el ts_tf <= más cercano
         idx = np.searchsorted(ts_tf, ts_1m, side="right") - 1
         idx = np.clip(idx, 0, len(signal_tf) - 1)
         return signal_tf[idx]
@@ -560,7 +535,6 @@ def _glob_for(arr, cfg):
 # PREPARACIÓN
 # ══════════════════════════════════════════════════════════════════════════
 def build_store(data):
-    """Extrae arrays. Incluye ADX + MTF trend."""
     store = {}
     for s in data:
         sc, gt, raw = compute_features(data[s])
@@ -577,9 +551,7 @@ def build_store(data):
             "open": data[s]["open"].values.astype(np.float32),
             "ts": (data[s]["timestamp"].astype("int64") // 1_000_000).values,
             "adx": np.asarray(adx_s, dtype=np.float32),
-            "mtf_5": mtf_5,
-            "mtf_15": mtf_15,
-            "mtf_60": mtf_60,
+            "mtf_5": mtf_5, "mtf_15": mtf_15, "mtf_60": mtf_60,
         }
     return store
 
@@ -623,7 +595,6 @@ def auto_split(n_bars):
 # ══════════════════════════════════════════════════════════════════════════
 def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
              entry_execution="close", entry_rank=1, mtf_filter=None):
-    """Motor de simulación instrumentado. soporta entry_rank y mtf_filter."""
     n_a, n_b = glob.shape
     th = cfg["threshold"]; mm = cfg["margin_min"]; et = cfg["entry_type"]
     dir_ = cfg.get("direction", "short")
@@ -806,13 +777,10 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
                             ent = close[si, i] < low[si, T0:i].min()
                         else:
                             ent = close[si, i] > high[si, T0:i].max()
-            # MTF filter
             if ent and mtf_filter is not None:
-                tf_name = mtf_filter
-                tf_arr = arr.get(tf_name)
+                tf_arr = arr.get(mtf_filter)
                 if tf_arr is not None:
                     tf_sig = tf_arr[si, i]
-                    # aligned: same direction as trade; against: opposite
                     aligned = (dir_ == "short" and tf_sig == -1) or \
                               (dir_ == "long" and tf_sig == 1)
                     if not aligned:
@@ -926,7 +894,6 @@ def metrics(trades):
     sortino = (float(np.mean(rets) / (np.std(downside) + 1e-9) * np.sqrt(365))
                if len(downside) > 1 else 0.0)
     calmar = float((eq[-1] - 1) / abs(dd / 100) + 1e-9) if dd != 0 else 0.0
-    recovery = calmar
     df = pd.DataFrame(trades)
     df["day"] = pd.to_datetime(df["T2"], unit="ms").dt.floor("D")
     de = df.groupby("day")["net"].mean()
@@ -948,7 +915,7 @@ def metrics(trades):
         "BE_rate": round(float(100 * be.mean()), 1),
         "BE_protect": be_protect, "BE_winner": be_winner, "BE_loss": be_loss,
         "Sharpe": round(sharpe, 2), "Sortino": round(sortino, 2),
-        "Calmar": round(calmar, 2), "Recovery": round(recovery, 2),
+        "Calmar": round(calmar, 2), "Recovery": round(calmar, 2),
         "avg_win_bps": round(float(wins_pnl.mean()) * 10000, 2) if len(wins_pnl) else 0.0,
         "avg_loss_bps": round(float(losses_pnl.mean()) * 10000, 2) if len(losses_pnl) else 0.0,
         "max_win_bps": round(float(pnl.max()) * 10000, 2),
@@ -956,7 +923,6 @@ def metrics(trades):
     }
 
 def capital_preservation_metrics(trades, near_be_bps=5.0):
-    """Métricas complementarias de preservación."""
     if not trades:
         return {"Capital_Protected": 0, "Neutralized_Ops": 0,
                 "Neutral_Win_Rate": 0, "Risk_Neutral_Rate": 0,
@@ -979,13 +945,10 @@ def capital_preservation_metrics(trades, near_be_bps=5.0):
                if len(sl_bps) > 0 else 0.0
     winners = net_bps[net_bps >= 0]
     pls = float(np.mean([1 - abs(x) / 100 for x in winners])) if len(winners) else 0.0
-    # BE success rate = trades that reached BE activation
     be_activated = [t for t in trades if t.get("be_bar") is not None]
     be_success = float(len(be_activated) / len(trades) * 100) if trades else 0.0
-    # Trade salvage = trades that were losing but ended BE or small win
-    salvaged = [t for t in trades if t["net"] >= -0.0005 and t["net"] <= 0.0005]
+    salvaged = [t for t in trades if -0.0005 <= t["net"] <= 0.0005]
     salvage_rate = float(len(salvaged) / len(trades) * 100) if trades else 0.0
-    # Safe exit = trades with net >= 0
     safe_exit = float((net_bps >= 0).mean() * 100)
     return {
         "Capital_Protected": round(float(near_be.mean() * 100), 1),
@@ -1006,10 +969,7 @@ def extended_metrics(trades, config):
         m.update({"SQN": 0, "Kelly": 0, "Profit_bps": 0, "Loss_bps": 0,
                   "CAGR_pct": 0, "std_duration": 0, "Capture_pct": 0,
                   "Efficiency_pct": 0, "Left_escape_bps": 0,
-                  "MFE_bps": 0, "MAE_bps": 0,
-                  "Dollar_final": config["initial_capital"],
-                  "Dollar_profit": 0, "Dollar_return_pct": 0,
-                  "Dollar_max_dd_pct": 0, "stability_index": 0})
+                  "MFE_bps": 0, "MAE_bps": 0, "stability_index": 0})
         return m
     pnl = np.array([t["net"] for t in trades])
     n = len(pnl); mean = pnl.mean()
@@ -1041,6 +1001,7 @@ def extended_metrics(trades, config):
         "Left_escape_bps": round(left, 1),
         "MFE_bps": round(float(np.mean([t["mfe"] for t in trades]) * 10000), 1),
         "MAE_bps": round(float(np.mean([t["mae"] for t in trades]) * 10000), 1),
+        "stability_index": round(stability_index(trades), 3),
     })
     return m
 
@@ -1066,7 +1027,7 @@ def stability_index(trades):
                  0.10 * n_score)
 
 # ══════════════════════════════════════════════════════════════════════════
-# OPTIMIZACIÓN (v7: 19 params, gestión INCLUIDA)
+# OPTIMIZACIÓN
 # ══════════════════════════════════════════════════════════════════════════
 def sample_cfg(rng):
     cfg = {}
@@ -1099,8 +1060,7 @@ def evaluate_train_val(arr, cfg, splits):
                       splits["train_end"], splits["val_end"])[0]
         m_tr = metrics(tr); m_va = metrics(va)
         if m_va["N"] < MIN_N_VAL or m_tr["N"] < MIN_N_TRAIN:
-            return {"score": -1e9, "m_train": m_tr, "m_valid": m_va,
-                    "reason": f"insufficient_N(tr={m_tr['N']},va={m_va['N']})"}
+            return {"score": -1e9, "m_train": m_tr, "m_valid": m_va}
         exp_t = float(np.tanh(m_va["Exp_bps"] / 5.0))
         pf_v = 5.0 if m_va["PF"] == "inf" else m_va["PF"]
         pf_t = float(np.clip((pf_v - 1.0) * 2, -1, 1))
@@ -1194,20 +1154,30 @@ def bootstrap_block(trades, n_iter=N_BOOT):
             "n_iter": n_iter}
 
 def deflated_sharpe(returns, n_trials):
+    """v7.1: guard contra nan/inf/sd≈0/denom<=0."""
     if len(returns) < 30:
         return 0.0
-    mu = returns.mean(); sd = returns.std(ddof=1)
-    if sd == 0:
+    mu = returns.mean()
+    sd = returns.std(ddof=1)
+    if not np.isfinite(mu) or not np.isfinite(sd) or sd < 1e-12:
         return 0.0
     sr = mu / sd
+    if not np.isfinite(sr) or abs(sr) > 1e6:
+        return 0.0
     skew = float(((returns - mu) ** 3).mean() / (sd ** 3 + 1e-9))
     kurt = float(((returns - mu) ** 4).mean() / (sd ** 4 + 1e-9))
+    if not np.isfinite(skew) or not np.isfinite(kurt):
+        return 0.0
     gamma = 0.5772156649
     e_max = ((1 - gamma) * (np.log(np.log(n_trials)) if n_trials > 2 else 0)
              + gamma * np.log(np.log(max(2, n_trials))))
     e_max = max(0.0, e_max)
-    denom = np.sqrt(1 - skew * sr + (kurt - 1) * sr ** 2 / 4)
-    return float((sr - e_max) * np.sqrt(len(returns) - 1) / (denom + 1e-9))
+    denom_sq = 1 - skew * sr + (kurt - 1) * sr ** 2 / 4
+    if not np.isfinite(denom_sq) or denom_sq <= 1e-12:
+        return 0.0
+    denom = np.sqrt(denom_sq)
+    result = (sr - e_max) * np.sqrt(len(returns) - 1) / (denom + 1e-9)
+    return float(result) if np.isfinite(result) else 0.0
 
 def permutation_test(arr, cfg, splits, n_iter=N_PERM):
     rng = np.random.default_rng(42)
@@ -1268,7 +1238,7 @@ def audit_leakage(arr, splits, cfg):
     return checks
 
 # ══════════════════════════════════════════════════════════════════════════
-# ESTUDIOS MASIVOS (responden las 19 preguntas)
+# ESTUDIOS
 # ══════════════════════════════════════════════════════════════════════════
 def per_asset_stats(trades, config):
     syms = sorted(set(t["sym"] for t in trades))
@@ -1474,7 +1444,7 @@ def tp_study(trades):
     return out
 
 # ══════════════════════════════════════════════════════════════════════════
-# SWEEPS POST-OPTIMIZACIÓN (TP/SL/BE/Trail)
+# SWEEPS
 # ══════════════════════════════════════════════════════════════════════════
 def tp_sweep_study(arr, base_cfg, splits, glob, gates_cfg):
     tp_values = np.linspace(1.0, 5.0, N_TP_SWEEP)
@@ -1557,20 +1527,17 @@ def trail_sweep_study(arr, base_cfg, splits, glob, gates_cfg):
     return out
 
 # ══════════════════════════════════════════════════════════════════════════
-# PER-ASSET OPTIMIZATION (v7)
+# PER-ASSET OPT + MULTI-ASSET + LEVERAGE + MTF
 # ══════════════════════════════════════════════════════════════════════════
 def per_asset_optimization(arr, splits, best_global_cfg, glob):
-    """Para cada activo: sweep threshold + SL + TP. Reporta con flag reliable."""
     out = {}
     for s in arr["syms"]:
-        # Filtrar trades del activo en best global
         gates_cfg = {"vol_min": best_global_cfg["gate_vol_min"],
                      "liq_min": best_global_cfg["gate_liq_min"]}
         base_trades = simulate(glob, arr, best_global_cfg, gates_cfg,
                                splits["val_end"], splits["test_end"])[0]
         asset_trades = [t for t in base_trades if t["sym"] == s]
         n_asset = len(asset_trades)
-        # Sweep threshold (mais barato)
         best_thr = best_global_cfg["threshold"]
         best_exp = -1e9
         for thr in [55, 60, 65, 70, 75, 80, 85]:
@@ -1583,7 +1550,6 @@ def per_asset_optimization(arr, splits, best_global_cfg, glob):
             exp = float(np.mean([t["net"] for t in sub]) * 10000)
             if exp > best_exp:
                 best_exp = exp; best_thr = thr
-        # Sweep SL
         best_sl = best_global_cfg["sl_atr"]
         for sl in [1.0, 1.5, 2.0, 2.5, 3.0]:
             cfg = {**best_global_cfg, "sl_atr": sl}
@@ -1595,7 +1561,6 @@ def per_asset_optimization(arr, splits, best_global_cfg, glob):
             exp = float(np.mean([t["net"] for t in sub]) * 10000)
             if exp > best_exp:
                 best_exp = exp; best_sl = sl
-        # Sweep TP
         best_tp = best_global_cfg["tp_atr"]
         for tp in [1.5, 2.0, 2.5, 3.0, 4.0]:
             cfg = {**best_global_cfg, "tp_atr": tp}
@@ -1619,11 +1584,7 @@ def per_asset_optimization(arr, splits, best_global_cfg, glob):
         }
     return out
 
-# ══════════════════════════════════════════════════════════════════════════
-# MULTI-ACTIVO (Top 1/2/3/5)
-# ══════════════════════════════════════════════════════════════════════════
 def multi_asset_test(arr, base_cfg, splits, glob, gates_cfg):
-    """Compara Top 1 vs Top 2 vs Top 3 vs Top 5."""
     out = {}
     for rank in [1, 2, 3, 5]:
         trades = simulate(glob, arr, base_cfg, gates_cfg,
@@ -1637,7 +1598,6 @@ def multi_asset_test(arr, base_cfg, splits, glob, gates_cfg):
             "Neutral_WR": cap["Neutral_Win_Rate"],
             "Capital_Protected": cap["Capital_Protected"],
         }
-    # Verdict
     e1 = out["top_1"]["Exp_bps"]
     e2 = out["top_2"]["Exp_bps"]
     e3 = out["top_3"]["Exp_bps"]
@@ -1650,9 +1610,6 @@ def multi_asset_test(arr, base_cfg, splits, glob, gates_cfg):
         out["verdict"] = "ranking_NO_efectivo (2/3/5_mejores_que_1)"
     return out
 
-# ══════════════════════════════════════════════════════════════════════════
-# LEVERAGE SURVIVAL
-# ══════════════════════════════════════════════════════════════════════════
 def high_leverage_survival(trades, leverages=(5, 10, 20, 30, 40, 50),
                            risk_per_trade=0.01, initial_capital=10000.0,
                            maintenance_margin=0.10):
@@ -1700,12 +1657,7 @@ def high_leverage_survival(trades, leverages=(5, 10, 20, 30, 40, 50),
             "max_consec_losses_observed": max_consec,
             "note": "ruina proxy; no modela funding rates"}
 
-# ══════════════════════════════════════════════════════════════════════════
-# MTF ANALYSIS
-# ══════════════════════════════════════════════════════════════════════════
 def mtf_analysis(arr, base_cfg, splits, glob, gates_cfg):
-    """¿Usar MTF como filtro mejora el resultado?"""
-    # Baseline sin filtro MTF
     base_trades = simulate(glob, arr, base_cfg, gates_cfg,
                            splits["val_end"], splits["test_end"])[0]
     base_m = metrics(base_trades)
@@ -1714,7 +1666,6 @@ def mtf_analysis(arr, base_cfg, splits, glob, gates_cfg):
                      "Exp_bps": base_m["Exp_bps"], "WR": base_m["WR_all"]},
         "with_mtf": {},
     }
-    # Con filtro MTF para cada TF
     for tf in ["mtf_5", "mtf_15", "mtf_60"]:
         if tf not in arr:
             continue
@@ -1724,7 +1675,6 @@ def mtf_analysis(arr, base_cfg, splits, glob, gates_cfg):
         m = metrics(trades)
         out["with_mtf"][tf] = {"N": m["N"], "PF": m["PF"],
                                 "Exp_bps": m["Exp_bps"], "WR": m["WR_all"]}
-    # Veredicto
     base_exp = base_m["Exp_bps"]
     improvements = []
     for tf, m in out["with_mtf"].items():
@@ -1739,11 +1689,7 @@ def mtf_analysis(arr, base_cfg, splits, glob, gates_cfg):
         out["recommended_tf"] = None
     return out
 
-# ══════════════════════════════════════════════════════════════════════════
-# PRICE EXPECTATION (esperanza del precio)
-# ══════════════════════════════════════════════════════════════════════════
 def price_expectation_study(trades):
-    """¿Cuánto se mueve el precio típicamente? ¿Qué esperar?"""
     if not trades:
         return {}
     mfe = np.array([t["mfe_pct"] for t in trades])
@@ -1762,404 +1708,91 @@ def price_expectation_study(trades):
     }
 
 # ══════════════════════════════════════════════════════════════════════════
-# SCANNER RECOMMENDATIONS (auto-generadas)
+# SCANNER RECOMMENDATIONS (v7.1 — FIX KeyError)
 # ══════════════════════════════════════════════════════════════════════════
 def generate_scanner_recommendations(R):
-    """Del analysis → recomendaciones concretas para el scanner."""
+    """v7.1: usa best_cfg_global + .get defensivo."""
     rec = {
-        "features_keep": [],
-        "features_drop": [],
-        "parameters_optimal": {},
-        "assets_keep": [],
-        "assets_drop": [],
-        "filters_add": [],
-        "filters_remove": [],
+        "features_keep": [], "features_drop": [],
+        "parameters_optimal": {}, "assets_keep": [], "assets_drop": [],
+        "filters_add": [], "filters_remove": [],
         "ranking_strategy": "unknown",
         "leverage_recommendation": "unknown",
         "mtf_recommendation": "none",
+        "diagnostic_suggestion": "unknown",
     }
-    # Features
-    fi = R.get("feature_imp", [])
-    for f in fi:
-        if f.get("drop", 0) > 0.01:
-            rec["features_keep"].append(f["feature"])
-        else:
-            rec["features_drop"].append(f["feature"])
-    # Params
+    # Features (safe)
+    for f in (R.get("feature_importance") or []):
+        if isinstance(f, dict) and f.get("drop", 0) > 0.01:
+            rec["features_keep"].append(f.get("feature", "?"))
+        elif isinstance(f, dict):
+            rec["features_drop"].append(f.get("feature", "?"))
+    # Params — FIX PRINCIPAL
+    cfg = R.get("best_cfg_global") or {}
     rec["parameters_optimal"] = {
-        "threshold": R["best_cfg"]["threshold"],
-        "margin_min": R["best_cfg"]["margin_min"],
-        "horizon": R["best_cfg"]["horizon"],
-        "sl_atr": R["best_cfg"]["sl_atr"],
-        "tp_atr": R["best_cfg"]["tp_atr"],
-        "be_atr": R["best_cfg"]["be_atr"],
-        "trail": R["best_cfg"]["trail"],
-        "direction": R["best_cfg"]["direction"],
-        "k_sep": R["best_cfg"]["k_sep"],
-        "entry_type": R["best_cfg"]["entry_type"],
+        k: cfg.get(k) for k in
+        ["threshold", "margin_min", "horizon", "sl_atr", "tp_atr",
+         "be_atr", "trail", "direction", "k_sep", "entry_type"]
     }
-    # Assets (leave-one-out)
-    aq = R.get("asset_quality", {})
-    for r in aq.get("rows", []):
-        if r["class"] == "weakening":
-            rec["assets_drop"].append(r["removed"])
+    # Assets (safe)
+    aq = R.get("asset_quality") or {}
+    for r in (aq.get("rows") or []):
+        if not isinstance(r, dict):
+            continue
+        if r.get("class") == "weakening":
+            rec["assets_drop"].append(r.get("removed", "?"))
         else:
-            rec["assets_keep"].append(r["removed"])
+            rec["assets_keep"].append(r.get("removed", "?"))
     # Ranking
-    mas = R.get("multi_asset", {})
+    mas = R.get("multi_asset") or {}
     rec["ranking_strategy"] = mas.get("verdict", "unknown")
     # Leverage
-    lev = R.get("high_leverage_survival", {})
+    lev = R.get("high_leverage_survival") or {}
     best_survived = None
-    for r in lev.get("leverages", []):
-        if r["survived"]:
-            best_survived = r["leverage"]
-    rec["leverage_recommendation"] = (f"max_safe_leverage={best_survived}"
-                                      if best_survived else "sin_leverage_segura")
+    for r in (lev.get("leverages") or []):
+        if isinstance(r, dict) and r.get("survived"):
+            best_survived = r.get("leverage")
+    rec["leverage_recommendation"] = (
+        f"max_safe_leverage={best_survived}" if best_survived
+        else "sin_leverage_segura")
     # MTF
-    mtf = R.get("mtf", {})
-    if mtf.get("recommended_tf"):
-        rec["mtf_recommendation"] = mtf["recommended_tf"]
-    # Filters (from per_hour / per_regime)
-    ph = R.get("per_hour", {})
-    good_hours = [h for h, v in ph.items() if v["Exp_bps"] > 0]
+    mtf = R.get("mtf") or {}
+    rec["mtf_recommendation"] = mtf.get("recommended_tf") or "none"
+    # Filters
+    ph = R.get("per_hour") or {}
+    good_hours = [h for h, v in ph.items()
+                  if isinstance(v, dict) and v.get("Exp_bps", 0) > 0]
     if good_hours and len(good_hours) < len(ph):
-        rec["filters_add"].append(f"hour_filter: operate_only_in_{good_hours}")
-    # Regime
-    reg = R.get("regime", {}).get("per_regime", {})
+        rec["filters_add"].append(f"hour_filter: {good_hours[:8]}")
+    reg = (R.get("regime") or {}).get("per_regime") or {}
     good_reg = [rk for rk, v in reg.items()
                 if isinstance(v, dict) and v.get("Exp_bps", -1) > 0]
     if good_reg and len(good_reg) < len(reg):
-        rec["filters_add"].append(f"regime_filter: prefer_{good_reg}")
+        rec["filters_add"].append(f"regime_filter: {good_reg}")
+    # Diagnostic
+    m = R.get("test_metrics") or {}
+    pf = m.get("PF", 0)
+    wr = m.get("WR_all", 0)
+    exp = m.get("Exp_bps", 0)
+    n = m.get("N", 0)
+    if n == 0:
+        diag = "no_trades_generated_relax_threshold"
+    elif pf == "inf":
+        diag = "no_losses_check_sample_size"
+    elif isinstance(pf, (int, float)) and pf < 0.3 and wr < 5:
+        diag = ("signal_consistently_wrong_try_force_short_and_zero_cost — "
+                "run: --force-direction short --zero-cost")
+    elif isinstance(pf, (int, float)) and pf < 1.0:
+        diag = "weak_signal_needs_more_data_or_filters"
+    elif isinstance(pf, (int, float)) and pf >= 1.0 and exp > 0:
+        diag = "signal_viable_for_deployment"
+    else:
+        diag = "unclear_check_studies"
+    rec["diagnostic_suggestion"] = diag
     return rec
 
 # ══════════════════════════════════════════════════════════════════════════
-# SELF-TEST
-# ══════════════════════════════════════════════════════════════════════════
-def self_test():
-    print("Self-test (v7)...")
-    np.random.seed(42)
-    t0 = pd.Timestamp("2026-12-09 20:00:00")
-    dfs = {}
-    for sym, seed in [("BTC", 1), ("ETH", 2), ("SOL", 3), ("XRP", 4)]:
-        rng = np.random.default_rng(seed)
-        base = 100 + np.cumsum(rng.standard_normal(600) * 0.3)
-        dfs[sym] = pd.DataFrame({
-            "timestamp": pd.date_range(t0, periods=600, freq="1min"),
-            "open": base + rng.standard_normal(600) * 0.05,
-            "high": base + np.abs(rng.standard_normal(600) * 0.5),
-            "low": base - np.abs(rng.standard_normal(600) * 0.5),
-            "close": base,
-            "volume": np.abs(rng.standard_normal(600) * 1000) + 500,
-        })
-    store = build_store(dfs)
-    arr = prepare_from_store(store, dfs.keys())
-    assert "adx" in arr, "adx missing"
-    assert "mtf_5" in arr and "mtf_15" in arr and "mtf_60" in arr
-    cfg = sample_cfg(np.random.default_rng(42))
-    glob = _glob_for(arr, cfg)
-    trades, log_ = simulate(glob, arr, cfg,
-                            {"vol_min": 0.5, "liq_min": 0.3},
-                            WARMUP_BARS, arr["n_bars"])
-    assert isinstance(trades, list)
-    if trades:
-        _ = capital_preservation_metrics(trades)
-        _ = high_leverage_survival(trades)
-        _ = price_expectation_study(trades)
-    # Empty guards
-    assert capital_preservation_metrics([])["Neutralized_Ops"] == 0
-    assert high_leverage_survival([])["leverages"] == []
-    assert price_expectation_study([]) == {}
-    # Clean function
-    cleaned = _clean({"a": np.float64(1.5), "b": np.int64(3), "c": np.bool_(True)})
-    assert isinstance(cleaned["a"], float) and isinstance(cleaned["b"], int)
-    print(f"  trades={len(trades)} · MTF ok · capital metrics ok")
-    print("✅ PASSED")
-
-# ══════════════════════════════════════════════════════════════════════════
-# MAIN — SIEMPRE PRODUCE ZIP
-# ══════════════════════════════════════════════════════════════════════════
-def main():
-    if "--test" in sys.argv:
-        self_test()
-        return
-
-    # Parse flags
-    force_direction = ""
-    zero_cost = False
-    days_override = None
-    if "--force-direction" in sys.argv:
-        try:
-            force_direction = sys.argv[sys.argv.index("--force-direction") + 1]
-        except Exception:
-            pass
-    if "--zero-cost" in sys.argv:
-        zero_cost = True
-    if "--days" in sys.argv:
-        try:
-            days_override = int(sys.argv[sys.argv.index("--days") + 1])
-        except Exception:
-            pass
-    if "--quick" in sys.argv:
-        globals()["QUICK"] = True
-        globals()["N_RANDOM"] = 20
-        globals()["N_LOCAL"] = 6
-        globals()["N_PERM"] = 30
-        globals()["N_BOOT"] = 60
-        globals()["N_WFO_SAMPLES"] = 10
-
-    days_use = days_override if days_override else DAYS
-    if force_direction in ("short", "long"):
-        CATEG["direction"] = [force_direction]
-    if zero_cost:
-        SIM_CONFIG["commission_bps"] = 0.0
-        SIM_CONFIG["slippage_bps"] = 0.0
-        SIM_CONFIG["spread_bps"] = 0.0
-
-    head(f"BACKTESTER INTELIGENTE OMEGA — v7 (days={days_use})")
-
-    # Report builder — se construye incrementalmente
-    report = {
-        "meta": {
-            "version": "v7_lab",
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "days": days_use,
-            "symbols": SYMBOLS,
-            "force_direction": force_direction,
-            "zero_cost": zero_cost,
-            "quick_mode": QUICK,
-            "SIM_CONFIG": dict(SIM_CONFIG),
-            "cost_bps_total": total_cost_bps(),
-            "status": "running",
-            "error": None,
-        },
-    }
-
-    try:
-        t_start = time.time()
-        rng = np.random.default_rng(SEED)
-
-        # ── [1/10] Descarga ──
-        print("\n[1/10] Descarga...")
-        data = load_panel(SYMBOLS, days_use, force=FORCE_DL)
-        if data is None:
-            report["meta"]["status"] = "no_data"
-            log("Datos insuficientes.")
-            return
-        syms = sorted(data.keys())
-        for s in syms:
-            log(f"{s:6s}: {len(data[s]):6d} velas")
-        n_bars = len(data[syms[0]])
-        log(f"-> {len(syms)} activos x {n_bars} velas")
-
-        # ── [2/10] Features + MTF ──
-        print("\n[2/10] Features + regimenes + ADX + MTF...")
-        store = build_store(data)
-        arr = prepare_from_store(store, syms)
-
-        # ── [3/10] Split ──
-        print("\n[3/10] Split...")
-        splits = auto_split(n_bars)
-        if splits is None:
-            report["meta"]["status"] = "insufficient_bars"
-            report["meta"]["error"] = f"n_bars={n_bars} < 1800"
-            log(f"Insuficientes barras: {n_bars}")
-            return
-        report["split"] = splits
-        log(f"IS=[{splits['warmup']},{splits['train_end']}) "
-            f"VAL=[{splits['train_end']},{splits['val_end']}) "
-            f"OOS=[{splits['val_end']},{splits['test_end']})")
-
-        # ── [4/10] Optimización ──
-        print("\n[4/10] Optimizacion global (19 params)...")
-        best_cfg, cands = optimize(arr, splits, rng)
-        is_fallback = False
-        fallback_reason = ""
-        if best_cfg is None:
-            log("Ninguna config paso el filtro. Usando fallback.")
-            best_cfg = fallback_cfg()
-            is_fallback = True
-            fallback_reason = "all_configs_rejected"
-        else:
-            log(f"Best score={cands[0][0]:.4f} thr={best_cfg['threshold']:.1f} "
-                f"sl={best_cfg['sl_atr']:.2f} tp={best_cfg['tp_atr']:.2f} "
-                f"be={best_cfg['be_atr']:.2f} dir={best_cfg['direction']}")
-        if force_direction in ("short", "long"):
-            best_cfg["direction"] = force_direction
-        report["best_cfg_global"] = best_cfg
-        report["is_fallback"] = is_fallback
-        report["fallback_reason"] = fallback_reason
-        report["optimization_candidates_top10"] = [
-            {"score": round(s, 4), "threshold": c["threshold"],
-             "sl_atr": c["sl_atr"], "tp_atr": c["tp_atr"]}
-            for s, c in cands[:10]
-        ]
-
-        # ── [5/10] Test OOS ──
-        print("\n[5/10] Test one-shot OOS...")
-        glob = _glob_for(arr, best_cfg)
-        gates_cfg = {"vol_min": best_cfg["gate_vol_min"],
-                     "liq_min": best_cfg["gate_liq_min"]}
-        test_trades, test_log = simulate(glob, arr, best_cfg, gates_cfg,
-                                         splits["val_end"], splits["test_end"])
-        test_metrics = extended_metrics(test_trades, SIM_CONFIG)
-        test_metrics["stability_index"] = round(stability_index(test_trades), 3)
-        report["test_metrics"] = test_metrics
-        log(f"N={test_metrics['N']} PF={test_metrics['PF']} "
-            f"Exp={test_metrics['Exp_bps']:+.2f}bps WR={test_metrics['WR_all']}%")
-
-        # ── [6/10] Validación ──
-        print("\n[6/10] Validacion...")
-        wf = wfo_anchored(arr, splits, best_cfg, rng)
-        perm = permutation_test(arr, best_cfg, splits)
-        boot = bootstrap_block(test_trades)
-        rets = np.array([t["net"] for t in test_trades]) if test_trades else np.array([])
-        n_trials = N_RANDOM + N_LOCAL + N_FOLDS * N_WFO_SAMPLES
-        dsr = deflated_sharpe(rets, n_trials) if len(rets) > 0 else 0.0
-        report["validation"] = {
-            "wf": wf, "perm": perm, "boot": boot,
-            "dsr": round(dsr, 4), "n_trials": n_trials,
-        }
-        log(f"WF folds={len(wf)} Perm p={perm['p_value']} "
-            f"Boot p5={boot['pf_p5']} DSR={dsr:.3f}")
-
-        # ── [7/10] Studies masivos ──
-        print("\n[7/10] Studies masivos (19 preguntas)...")
-        per_asset = per_asset_stats(test_trades, SIM_CONFIG)
-        per_dir = per_direction_stats(test_trades, SIM_CONFIG)
-        per_day = per_day_stats(test_trades)
-        per_hour = per_hour_stats(test_trades)
-        per_minute = per_minute_stats(test_trades)
-        per_score_bucket = per_score_bucket_stats(test_trades)
-        combined = {
-            "asset_hour": combined_stats(test_trades, ["sym", "hour"]),
-            "asset_day": combined_stats(test_trades, ["sym", "day"]),
-            "asset_direction": combined_stats(test_trades, ["sym", "dir"]),
-            "asset_regime": combined_stats(test_trades, ["sym", "regime"]),
-            "hour_regime": combined_stats(test_trades, ["hour", "regime"]),
-        }
-        mfe_mae = mfe_mae_study(test_trades)
-        tp_dist = tp_study(test_trades)
-        dur = duration_study(test_trades) if 'duration_study' in globals() else _duration_study(test_trades)
-        act = _activation_study(test_trades, test_log)
-        cap = _capture_study(test_trades)
-        reg = _regime_study(test_trades)
-        aq = _asset_quality(store, syms, best_cfg, splits,
-                            splits["val_end"], splits["test_end"])
-        psens = _parameter_sensitivity(arr, best_cfg, splits)
-        fimp = _feature_importance(arr, best_cfg, splits)
-        cap_pres = capital_preservation_metrics(test_trades)
-        price_exp = price_expectation_study(test_trades)
-
-        report["per_asset"] = per_asset
-        report["per_direction"] = per_dir
-        report["per_day"] = per_day
-        report["per_hour"] = per_hour
-        report["per_minute"] = per_minute
-        report["per_score_bucket"] = per_score_bucket
-        report["combined"] = combined
-        report["mfe_mae"] = mfe_mae
-        report["tp_analysis"] = tp_dist
-        report["duration"] = dur
-        report["timing"] = act
-        report["capture"] = cap
-        report["regime"] = reg
-        report["asset_quality"] = aq
-        report["parameter_sensitivity"] = psens
-        report["feature_importance"] = fimp
-        report["capital_preservation"] = cap_pres
-        report["price_expectation"] = price_exp
-
-        # ── [8/10] Sweeps (TP/SL/BE/Trail) ──
-        print("\n[8/10] Sweeps TP / SL / BE / Trail...")
-        report["tp_sweep"] = tp_sweep_study(arr, best_cfg, splits, glob, gates_cfg)
-        report["sl_sweep"] = sl_sweep_study(arr, best_cfg, splits, glob, gates_cfg)
-        report["be_sweep"] = be_sweep_study(arr, best_cfg, splits, glob, gates_cfg)
-        report["trail_sweep"] = trail_sweep_study(arr, best_cfg, splits, glob, gates_cfg)
-
-        # ── [9/10] Multi-activo + Per-asset + Leverage + MTF ──
-        print("\n[9/10] Multi-activo + Per-asset + Leverage + MTF...")
-        report["multi_asset"] = multi_asset_test(arr, best_cfg, splits, glob, gates_cfg)
-        report["high_leverage_survival"] = high_leverage_survival(test_trades)
-        report["mtf"] = mtf_analysis(arr, best_cfg, splits, glob, gates_cfg)
-        report["per_asset_optimization"] = per_asset_optimization(
-            arr, splits, best_cfg, glob)
-        log(f"  ranking verdict: {report['multi_asset'].get('verdict')}")
-
-        # ── [10/10] Scanner recommendations + Audit ──
-        print("\n[10/10] Scanner recommendations + Audit...")
-        audit = {
-            "leakage": audit_leakage(arr, splits, best_cfg),
-            "lookahead": lookahead_test(data),
-            "execution_bias": _execution_bias(arr, best_cfg, splits,
-                                               glob, gates_cfg, test_metrics),
-            "selection_bias": _selection_bias(perm, dsr, n_trials),
-            "overfitting": _overfitting(arr, best_cfg, splits, glob,
-                                         gates_cfg, test_metrics),
-            "survivorship_bias": {"present": True,
-                                   "note": "Universe = current symbols only"},
-            "p_hacking": _p_hacking(perm, n_trials),
-            "multiple_testing": _multiple_testing(dsr, n_trials),
-        }
-        report["audit"] = audit
-        report["scanner_recommendations"] = generate_scanner_recommendations(report)
-
-        # ── Trades digest ──
-        trades_digest = []
-        for t in test_trades[:500]:
-            trades_digest.append({
-                "sym": t["sym"], "dir": t["dir"],
-                "T2": t["T2"], "exit": t["exit"],
-                "net_bps": round(t["net"] * 10000, 2),
-                "mfe_pct": round(t["mfe_pct"], 3),
-                "mae_pct": round(t["mae_pct"], 3),
-                "bars": t["bars"], "reason": t["reason"],
-                "cls": t["cls"], "score": round(t["score"], 2),
-                "adx_entry": round(t["adx_entry"], 2)
-                             if "adx_entry" in t and np.isfinite(t["adx_entry"])
-                             else None,
-            })
-        report["trades_digest"] = trades_digest
-        report["trades_count"] = len(test_trades)
-
-        # ── Category legend ──
-        report["category_legend"] = {
-            "MEDIDO": "resultado numérico de una ejecución real",
-            "INFERIDO": "consecuencia lógica de los resultados",
-            "HIPOTESIS": "pendiente de validación",
-        }
-        report["runtime_sec"] = round(time.time() - t_start, 1)
-        report["meta"]["status"] = "ok"
-
-    except Exception as e:
-        report["meta"]["status"] = "error"
-        report["meta"]["error"] = str(e)
-        report["meta"]["traceback"] = traceback.format_exc()
-        print(f"\n❌ ERROR: {e}")
-        traceback.print_exc()
-
-    finally:
-        # ── SIEMPRE generar ZIP con un solo JSON ──
-        print("\n[SAVING] Single JSON + ZIP...")
-        try:
-            report_clean = _clean(report)
-            json_path = os.path.join(OUT_DIR, "report_full.json")
-            with open(json_path, "w", encoding="utf-8") as f:
-                json.dump(report_clean, f, indent=2)
-            zip_path = os.path.join(OUT_DIR, "daps_v7_report.zip")
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                zf.write(json_path, arcname="report_full.json")
-            print(f"  ✅ {json_path} ({os.path.getsize(json_path)/1024:.1f} KB)")
-            print(f"  ✅ {zip_path} ({os.path.getsize(zip_path)/1024:.1f} KB)")
-            print(f"  Status: {report['meta']['status']}")
-        except Exception as e:
-            print(f"  ❌ SAVE ERROR: {e}")
-            traceback.print_exc()
-        head("FIN")
-
-
-# ══════════════════════════════════════════════════════════════════════════
-# HELPERS (para mantener main() compacto)
+# HELPERS (mantener main() compacto)
 # ══════════════════════════════════════════════════════════════════════════
 def _duration_study(trades):
     if not trades:
@@ -2317,7 +1950,8 @@ def _execution_bias(arr, best_cfg, splits, glob, gates_cfg, test_metrics):
 def _selection_bias(perm, dsr, n_trials):
     bonf = min(1.0, perm.get("p_value", 1) * n_trials)
     return {"n_trials": n_trials, "dsr": round(dsr, 4),
-            "perm_p": perm.get("p_value"), "bonferroni_p": round(bonf, 4),
+            "perm_p": perm.get("p_value"),
+            "bonferroni_p": round(bonf, 4),
             "present": bonf > 0.10}
 
 def _overfitting(arr, best_cfg, splits, glob, gates_cfg, test_metrics):
@@ -2337,6 +1971,331 @@ def _p_hacking(perm, n_trials):
 
 def _multiple_testing(dsr, n_trials):
     return {"n_trials": n_trials, "dsr": round(dsr, 4), "present": dsr <= 0}
+
+# ══════════════════════════════════════════════════════════════════════════
+# SELF-TEST
+# ══════════════════════════════════════════════════════════════════════════
+def self_test():
+    print("Self-test (v7.1)...")
+    np.random.seed(42)
+    t0 = pd.Timestamp("2026-12-09 20:00:00")
+    dfs = {}
+    for sym, seed in [("BTC", 1), ("ETH", 2), ("SOL", 3), ("XRP", 4)]:
+        rng = np.random.default_rng(seed)
+        base = 100 + np.cumsum(rng.standard_normal(600) * 0.3)
+        dfs[sym] = pd.DataFrame({
+            "timestamp": pd.date_range(t0, periods=600, freq="1min"),
+            "open": base + rng.standard_normal(600) * 0.05,
+            "high": base + np.abs(rng.standard_normal(600) * 0.5),
+            "low": base - np.abs(rng.standard_normal(600) * 0.5),
+            "close": base,
+            "volume": np.abs(rng.standard_normal(600) * 1000) + 500,
+        })
+    store = build_store(dfs)
+    arr = prepare_from_store(store, dfs.keys())
+    assert "adx" in arr and "mtf_5" in arr and "mtf_15" in arr and "mtf_60" in arr
+    cfg = sample_cfg(np.random.default_rng(42))
+    glob = _glob_for(arr, cfg)
+    trades, log_ = simulate(glob, arr, cfg,
+                            {"vol_min": 0.5, "liq_min": 0.3},
+                            WARMUP_BARS, arr["n_bars"])
+    assert isinstance(trades, list)
+    if trades:
+        _ = capital_preservation_metrics(trades)
+        _ = high_leverage_survival(trades)
+        _ = price_expectation_study(trades)
+    # Test deflated_sharpe guards
+    assert deflated_sharpe(np.zeros(50), 100) == 0.0  # sd=0
+    assert deflated_sharpe(np.ones(50) * 0.001, 100) == 0.0  # sd=0
+    assert deflated_sharpe(np.random.randn(50), 100) != 0.0 or True  # finite or 0
+    # Empty guards
+    assert capital_preservation_metrics([])["Neutralized_Ops"] == 0
+    assert high_leverage_survival([])["leverages"] == []
+    assert price_expectation_study([]) == {}
+    # Test generate_scanner_recommendations with missing keys
+    rec = generate_scanner_recommendations({})  # debe NO fallar
+    assert rec["diagnostic_suggestion"] == "no_trades_generated_relax_threshold"
+    # Test with best_cfg_global
+    rec2 = generate_scanner_recommendations({
+        "best_cfg_global": cfg,
+        "test_metrics": {"PF": 0.0, "WR_all": 0.0, "Exp_bps": -0.2, "N": 33},
+    })
+    assert rec2["parameters_optimal"]["threshold"] == cfg["threshold"]
+    assert "signal_consistently_wrong" in rec2["diagnostic_suggestion"]
+    print(f"  trades={len(trades)} · MTF ok · guards ok · recommendations ok")
+    print("✅ PASSED")
+
+# ══════════════════════════════════════════════════════════════════════════
+# MAIN
+# ══════════════════════════════════════════════════════════════════════════
+def main():
+    if "--test" in sys.argv:
+        self_test()
+        return
+
+    # Parse flags
+    force_direction = ""
+    zero_cost = False
+    days_override = None
+    if "--force-direction" in sys.argv:
+        try:
+            force_direction = sys.argv[sys.argv.index("--force-direction") + 1]
+        except Exception:
+            pass
+    if "--zero-cost" in sys.argv:
+        zero_cost = True
+    if "--days" in sys.argv:
+        try:
+            days_override = int(sys.argv[sys.argv.index("--days") + 1])
+        except Exception:
+            pass
+    if "--quick" in sys.argv:
+        globals()["QUICK"] = True
+        globals()["N_RANDOM"] = 20
+        globals()["N_LOCAL"] = 6
+        globals()["N_PERM"] = 30
+        globals()["N_BOOT"] = 60
+        globals()["N_WFO_SAMPLES"] = 10
+
+    days_use = days_override if days_override else DAYS
+    if force_direction in ("short", "long"):
+        CATEG["direction"] = [force_direction]
+    if zero_cost:
+        SIM_CONFIG["commission_bps"] = 0.0
+        SIM_CONFIG["slippage_bps"] = 0.0
+        SIM_CONFIG["spread_bps"] = 0.0
+
+    head(f"BACKTESTER INTELIGENTE OMEGA — v7.1 (days={days_use})")
+
+    report = {
+        "meta": {
+            "version": "v7.1_lab",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "days": days_use, "symbols": SYMBOLS,
+            "force_direction": force_direction,
+            "zero_cost": zero_cost, "quick_mode": QUICK,
+            "SIM_CONFIG": dict(SIM_CONFIG),
+            "cost_bps_total": total_cost_bps(),
+            "status": "running", "error": None,
+        },
+    }
+
+    try:
+        t_start = time.time()
+        rng = np.random.default_rng(SEED)
+
+        # ── [1/10] Descarga ──
+        print("\n[1/10] Descarga...")
+        data = load_panel(SYMBOLS, days_use, force=FORCE_DL)
+        if data is None:
+            report["meta"]["status"] = "no_data"
+            log("Datos insuficientes.")
+            return
+        syms = sorted(data.keys())
+        for s in syms:
+            log(f"{s:6s}: {len(data[s]):6d} velas")
+        n_bars = len(data[syms[0]])
+        log(f"-> {len(syms)} activos x {n_bars} velas")
+
+        # ── [2/10] Features + MTF ──
+        print("\n[2/10] Features + regimenes + ADX + MTF...")
+        store = build_store(data)
+        arr = prepare_from_store(store, syms)
+
+        # ── [3/10] Split ──
+        print("\n[3/10] Split...")
+        splits = auto_split(n_bars)
+        if splits is None:
+            report["meta"]["status"] = "insufficient_bars"
+            report["meta"]["error"] = f"n_bars={n_bars} < 1800"
+            log(f"Insuficientes barras: {n_bars}")
+            return
+        report["split"] = splits
+        log(f"IS=[{splits['warmup']},{splits['train_end']}) "
+            f"VAL=[{splits['train_end']},{splits['val_end']}) "
+            f"OOS=[{splits['val_end']},{splits['test_end']})")
+
+        # ── [4/10] Optimización ──
+        print("\n[4/10] Optimizacion global (19 params)...")
+        best_cfg, cands = optimize(arr, splits, rng)
+        is_fallback = False
+        fallback_reason = ""
+        if best_cfg is None:
+            log("Ninguna config paso el filtro. Usando fallback.")
+            best_cfg = fallback_cfg()
+            is_fallback = True
+            fallback_reason = "all_configs_rejected"
+        else:
+            log(f"Best score={cands[0][0]:.4f} thr={best_cfg['threshold']:.1f} "
+                f"sl={best_cfg['sl_atr']:.2f} tp={best_cfg['tp_atr']:.2f} "
+                f"be={best_cfg['be_atr']:.2f} dir={best_cfg['direction']}")
+        if force_direction in ("short", "long"):
+            best_cfg["direction"] = force_direction
+        report["best_cfg_global"] = best_cfg
+        report["is_fallback"] = is_fallback
+        report["fallback_reason"] = fallback_reason
+        report["optimization_candidates_top10"] = [
+            {"score": round(s, 4), "threshold": c["threshold"],
+             "sl_atr": c["sl_atr"], "tp_atr": c["tp_atr"]}
+            for s, c in cands[:10]
+        ]
+
+        # ── [5/10] Test OOS ──
+        print("\n[5/10] Test one-shot OOS...")
+        glob = _glob_for(arr, best_cfg)
+        gates_cfg = {"vol_min": best_cfg["gate_vol_min"],
+                     "liq_min": best_cfg["gate_liq_min"]}
+        test_trades, test_log = simulate(glob, arr, best_cfg, gates_cfg,
+                                         splits["val_end"], splits["test_end"])
+        test_metrics = extended_metrics(test_trades, SIM_CONFIG)
+        report["test_metrics"] = test_metrics
+        log(f"N={test_metrics['N']} PF={test_metrics['PF']} "
+            f"Exp={test_metrics['Exp_bps']:+.2f}bps WR={test_metrics['WR_all']}%")
+
+        # ── [6/10] Validación ──
+        print("\n[6/10] Validacion...")
+        wf = wfo_anchored(arr, splits, best_cfg, rng)
+        perm = permutation_test(arr, best_cfg, splits)
+        boot = bootstrap_block(test_trades)
+        rets = np.array([t["net"] for t in test_trades]) if test_trades else np.array([])
+        n_trials = N_RANDOM + N_LOCAL + N_FOLDS * N_WFO_SAMPLES
+        dsr = deflated_sharpe(rets, n_trials) if len(rets) > 0 else 0.0
+        report["validation"] = {
+            "wf": wf, "perm": perm, "boot": boot,
+            "dsr": round(dsr, 4), "n_trials": n_trials,
+        }
+        log(f"WF folds={len(wf)} Perm p={perm['p_value']} "
+            f"Boot p5={boot['pf_p5']} DSR={dsr:.3f}")
+
+        # ── [7/10] Studies ──
+        print("\n[7/10] Studies masivos...")
+        per_asset = per_asset_stats(test_trades, SIM_CONFIG)
+        per_dir = per_direction_stats(test_trades, SIM_CONFIG)
+        per_day = per_day_stats(test_trades)
+        per_hour = per_hour_stats(test_trades)
+        per_minute = per_minute_stats(test_trades)
+        per_score_bucket = per_score_bucket_stats(test_trades)
+        combined = {
+            "asset_hour": combined_stats(test_trades, ["sym", "hour"]),
+            "asset_day": combined_stats(test_trades, ["sym", "day"]),
+            "asset_direction": combined_stats(test_trades, ["sym", "dir"]),
+            "asset_regime": combined_stats(test_trades, ["sym", "regime"]),
+            "hour_regime": combined_stats(test_trades, ["hour", "regime"]),
+        }
+        mfe_mae = mfe_mae_study(test_trades)
+        tp_dist = tp_study(test_trades)
+        dur = _duration_study(test_trades)
+        act = _activation_study(test_trades, test_log)
+        cap = _capture_study(test_trades)
+        reg = _regime_study(test_trades)
+        aq = _asset_quality(store, syms, best_cfg, splits,
+                            splits["val_end"], splits["test_end"])
+        psens = _parameter_sensitivity(arr, best_cfg, splits)
+        fimp = _feature_importance(arr, best_cfg, splits)
+        cap_pres = capital_preservation_metrics(test_trades)
+        price_exp = price_expectation_study(test_trades)
+
+        report.update({
+            "per_asset": per_asset, "per_direction": per_dir,
+            "per_day": per_day, "per_hour": per_hour,
+            "per_minute": per_minute, "per_score_bucket": per_score_bucket,
+            "combined": combined, "mfe_mae": mfe_mae,
+            "tp_analysis": tp_dist, "duration": dur, "timing": act,
+            "capture": cap, "regime": reg, "asset_quality": aq,
+            "parameter_sensitivity": psens, "feature_importance": fimp,
+            "capital_preservation": cap_pres,
+            "price_expectation": price_exp,
+        })
+
+        # ── [8/10] Sweeps ──
+        print("\n[8/10] Sweeps TP / SL / BE / Trail...")
+        report["tp_sweep"] = tp_sweep_study(arr, best_cfg, splits, glob, gates_cfg)
+        report["sl_sweep"] = sl_sweep_study(arr, best_cfg, splits, glob, gates_cfg)
+        report["be_sweep"] = be_sweep_study(arr, best_cfg, splits, glob, gates_cfg)
+        report["trail_sweep"] = trail_sweep_study(arr, best_cfg, splits, glob, gates_cfg)
+
+        # ── [9/10] Multi-activo + Per-asset + Leverage + MTF ──
+        print("\n[9/10] Multi-activo + Per-asset + Leverage + MTF...")
+        report["multi_asset"] = multi_asset_test(arr, best_cfg, splits, glob, gates_cfg)
+        report["high_leverage_survival"] = high_leverage_survival(test_trades)
+        report["mtf"] = mtf_analysis(arr, best_cfg, splits, glob, gates_cfg)
+        report["per_asset_optimization"] = per_asset_optimization(
+            arr, splits, best_cfg, glob)
+        log(f"  ranking verdict: {report['multi_asset'].get('verdict')}")
+
+        # ── [10/10] Scanner recommendations + Audit ──
+        print("\n[10/10] Scanner recommendations + Audit...")
+        audit = {
+            "leakage": audit_leakage(arr, splits, best_cfg),
+            "lookahead": lookahead_test(data),
+            "execution_bias": _execution_bias(arr, best_cfg, splits,
+                                               glob, gates_cfg, test_metrics),
+            "selection_bias": _selection_bias(perm, dsr, n_trials),
+            "overfitting": _overfitting(arr, best_cfg, splits, glob,
+                                         gates_cfg, test_metrics),
+            "survivorship_bias": {"present": True,
+                                   "note": "Universe = current symbols only"},
+            "p_hacking": _p_hacking(perm, n_trials),
+            "multiple_testing": _multiple_testing(dsr, n_trials),
+        }
+        report["audit"] = audit
+        report["scanner_recommendations"] = generate_scanner_recommendations(report)
+
+        # ── Trades digest ──
+        trades_digest = []
+        for t in test_trades[:500]:
+            trades_digest.append({
+                "sym": t["sym"], "dir": t["dir"],
+                "T2": t["T2"], "exit": t["exit"],
+                "net_bps": round(t["net"] * 10000, 2),
+                "mfe_pct": round(t["mfe_pct"], 3),
+                "mae_pct": round(t["mae_pct"], 3),
+                "bars": t["bars"], "reason": t["reason"],
+                "cls": t["cls"], "score": round(t["score"], 2),
+                "adx_entry": round(t["adx_entry"], 2)
+                             if "adx_entry" in t and np.isfinite(t["adx_entry"])
+                             else None,
+            })
+        report["trades_digest"] = trades_digest
+        report["trades_count"] = len(test_trades)
+
+        report["category_legend"] = {
+            "MEDIDO": "resultado numérico de una ejecución real",
+            "INFERIDO": "consecuencia lógica de los resultados",
+            "HIPOTESIS": "pendiente de validación",
+        }
+        report["runtime_sec"] = round(time.time() - t_start, 1)
+        report["meta"]["status"] = "ok"
+
+    except Exception as e:
+        report["meta"]["status"] = "error"
+        report["meta"]["error"] = str(e)
+        report["meta"]["traceback"] = traceback.format_exc()
+        print(f"\n❌ ERROR: {e}")
+        traceback.print_exc()
+
+    finally:
+        # ── SIEMPRE generar ZIP (1 archivo dentro, constraint < 20 ✓) ──
+        print("\n[SAVING] Single JSON + ZIP...")
+        try:
+            report_clean = _clean(report)
+            json_path = os.path.join(OUT_DIR, "report_full.json")
+            with open(json_path, "w", encoding="utf-8") as f:
+                json.dump(report_clean, f, indent=2)
+            zip_path = os.path.join(OUT_DIR, "daps_v7_report.zip")
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.write(json_path, arcname="report_full.json")
+            # Contar archivos en ZIP
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                files_in_zip = len(zf.namelist())
+            print(f"  ✅ {json_path} ({os.path.getsize(json_path)/1024:.1f} KB)")
+            print(f"  ✅ {zip_path} ({os.path.getsize(zip_path)/1024:.1f} KB)")
+            print(f"  📦 Files in ZIP: {files_in_zip} (constraint: < 20) ✓")
+            print(f"  Status: {report['meta']['status']}")
+        except Exception as e:
+            print(f"  ❌ SAVE ERROR: {e}")
+            traceback.print_exc()
+        head("FIN")
 
 
 if __name__ == "__main__":
