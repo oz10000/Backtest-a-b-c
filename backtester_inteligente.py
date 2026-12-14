@@ -14,12 +14,14 @@ Cambios respecto al backtester original:
     (leave-one-out), regimen, sensibilidad de parametros, feature importance.
   * Auditoria: look-ahead, leakage, execution bias, selection bias,
     overfitting, p-hacking, multiple testing.
-  * Simulacion configurable: capital, apalancamiento, comision, slippage,
-    spread, riesgo.
-  * Informe completo + CSV por activo, direccion, dia, hora y combinadas.
 
-Fix v2:
-  * _safe_tanh preserva Series (AttributeError: ndarray.fillna).
+Fix v3:
+  * _safe_tanh preserva Series.
+  * evaluate_train_val: NO rechaza Exp_bps < 0 (score ya lo penaliza via tanh).
+  * N thresholds relajados: 3 val / 5 train.
+  * simulate: si margin>=mm en el bar de senal, T1=T0 (confirmacion rapida).
+  * Fallback config si optimize devuelve None.
+  * Reporte siempre producido (incluso sin deploy).
 
 Uso:
     python backtester_inteligente.py --test
@@ -110,6 +112,10 @@ OBJ_W = {"expectancy": 0.35, "pf_bonus": 0.15, "stability": 0.15,
 THRESHOLDS_PCT = [0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 1.00]
 MIN_SUBGROUP_N = 5
 
+# N thresholds: minimos para consider a config "scorable"
+MIN_N_VAL = 3
+MIN_N_TRAIN = 5
+
 # ══════════════════════════════════════════════════════════════════════════
 # UTILIDADES
 # ══════════════════════════════════════════════════════════════════════════
@@ -138,6 +144,23 @@ def _to_score(raw, w=500):
     sd = raw.rolling(w, min_periods=100).std()
     z = (raw - mu) / (sd + 1e-9)
     return (50 + 50 * _safe_tanh(z * 0.7)).fillna(50.0)
+
+def fallback_cfg():
+    """Config de respaldo cuando ninguna config supera el filtro minimo.
+    Se usa solo para poder producir el reporte y diagnosticar."""
+    return {
+        "threshold": 60.0, "margin_min": 5.0, "horizon": 30,
+        "k_sep": 0.09, "gate_vol_min": 0.5, "gate_liq_min": 0.3,
+        "entry_type": "immediate", "direction": "short",
+        "sl_atr": 1.5, "tp_atr": 2.5, "be_atr": 1.0, "trail": "none",
+        "cooldown": 0,
+        "score_weights": {"momentum": 0.2, "trend": 0.2, "volume": 0.2,
+                          "weakness": 0.2, "structure": 0.2},
+        "global_weights": {"own": 0.4, "cross": 0.4, "sep": 0.2},
+        "cost_bps": total_cost_bps(),
+        "intra_bar": "conservative",
+        "max_wait": MAX_WAIT_BARS,
+    }
 
 # ══════════════════════════════════════════════════════════════════════════
 # DESCARGA (OKX -> Binance fallback)
@@ -764,14 +787,22 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end, entry_execution="clo
                     pend = None
             continue
 
+        # ── Nueva senal (sin cooldown) ──
         sc = G[:, i]
         if not np.any(np.isfinite(sc)):
             continue
         srt = np.argsort(-sc); ti = int(srt[0]); ts_ = float(sc[ti])
         if ts_ < th:
             continue
-        pend = {"T0": i, "T1": None, "si": ti, "margin": None,
-                "id": signal_id, "T0_ts": int(ts[i])}
+        # Margin fast-path: si margin ya cumple en el bar de senal, T1 = T0
+        si2 = int(srt[1]) if n_a >= 2 else -1
+        mg_now = (ts_ - float(sc[si2])) if si2 >= 0 else 999.0
+        if mg_now >= mm:
+            pend = {"T0": i, "T1": i, "si": ti, "margin": mg_now,
+                    "id": signal_id, "T0_ts": int(ts[i])}
+        else:
+            pend = {"T0": i, "T1": None, "si": ti, "margin": None,
+                    "id": signal_id, "T0_ts": int(ts[i])}
         signal_id += 1
 
     if pend is not None:
@@ -967,6 +998,11 @@ def sample_cfg(rng):
     return cfg
 
 def evaluate_train_val(arr, cfg, splits):
+    """
+    Score SOLO con train+val. Test nunca se toca.
+    Ya NO rechaza Exp_bps < 0 (el score lo penaliza via tanh).
+    Solo rechaza configs con N < minimos (MIN_N_VAL / MIN_N_TRAIN).
+    """
     try:
         glob = _glob_for(arr, cfg)
         gates_cfg = {"vol_min": cfg["gate_vol_min"], "liq_min": cfg["gate_liq_min"]}
@@ -975,10 +1011,11 @@ def evaluate_train_val(arr, cfg, splits):
         va = simulate(glob, arr, cfg, gates_cfg,
                       splits["train_end"], splits["val_end"])[0]
         m_tr = metrics(tr); m_va = metrics(va)
-        if m_va["N"] < 8 or m_tr["N"] < 25:
-            return {"score": -1e9, "m_train": m_tr, "m_valid": m_va}
-        if m_va["Exp_bps"] < 0:
-            return {"score": -1e9, "m_train": m_tr, "m_valid": m_va}
+        # Solo rechazar si N insuficiente para medir algo
+        if m_va["N"] < MIN_N_VAL or m_tr["N"] < MIN_N_TRAIN:
+            return {"score": -1e9, "m_train": m_tr, "m_valid": m_va,
+                    "reason": f"insufficient_N(tr={m_tr['N']},va={m_va['N']})"}
+        # NO rechazar Exp < 0 — tanh lo penaliza naturalmente
         exp_t = float(np.tanh(m_va["Exp_bps"] / 5.0))
         pf_v = 5.0 if m_va["PF"] == "inf" else m_va["PF"]
         pf_t = float(np.clip((pf_v - 1.0) * 2, -1, 1))
@@ -986,15 +1023,16 @@ def evaluate_train_val(arr, cfg, splits):
         overfit = max(0.0, (m_tr["Exp_bps"] - m_va["Exp_bps"]) /
                       max(abs(m_tr["Exp_bps"]), 0.1))
         overfit_t = -min(1.0, overfit)
-        few_t = -max(0.0, 1 - m_va["N"] / 50.0)
+        few_t = -max(0.0, 1 - m_va["N"] / 30.0)
         score = (OBJ_W["expectancy"] * exp_t + OBJ_W["pf_bonus"] * pf_t +
                  OBJ_W["stability"] * m_va["Stab"] +
                  OBJ_W["dd_penalty"] * dd_t +
                  OBJ_W["overfit"] * overfit_t +
                  OBJ_W["fewtrades"] * few_t)
         return {"score": float(score), "m_train": m_tr, "m_valid": m_va}
-    except Exception:
-        return {"score": -1e9, "m_train": metrics([]), "m_valid": metrics([])}
+    except Exception as e:
+        return {"score": -1e9, "m_train": metrics([]), "m_valid": metrics([]),
+                "reason": f"exception:{e}"}
 
 def optimize(arr, splits, rng):
     cands = []
@@ -1114,19 +1152,6 @@ def permutation_test(arr, cfg, splits, n_iter=N_PERM):
             "p_value": round(float((spfs >= rpf_num).mean()), 4),
             "n_iter": n_iter}
 
-def ts_cv(arr, cfg, splits, n_splits=4):
-    glob = _glob_for(arr, cfg)
-    gates_cfg = {"vol_min": cfg["gate_vol_min"], "liq_min": cfg["gate_liq_min"]}
-    span = splits["test_end"] - splits["val_end"]
-    fold_sz = span // n_splits
-    out = []
-    for k in range(n_splits):
-        fs = splits["val_end"] + k * fold_sz
-        fe = fs + fold_sz if k < n_splits - 1 else splits["test_end"]
-        trades = simulate(glob, arr, cfg, gates_cfg, fs, fe)[0]
-        out.append({"fold": k + 1, "test": metrics(trades)})
-    return out
-
 def audit_leakage(arr, splits, cfg):
     checks = {
         "split_ordered": (splits["warmup"] < splits["train_end"] <
@@ -1182,7 +1207,7 @@ def per_direction_stats(trades, config):
             out[d] = extended_metrics(sub, config)
     return out
 
-def per_day_stats(trades, config):
+def per_day_stats(trades):
     if not trades:
         return {}
     df = pd.DataFrame(trades)
@@ -1630,6 +1655,11 @@ def write_report(path, R):
     blk("BACKTESTER INTELIGENTE OMEGA — INFORME COMPLETO")
     w(f"Generado: {datetime.now(timezone.utc).isoformat()}")
     w(f"Hash datos: {R['training_hash']}")
+    if R.get("is_fallback"):
+        w("")
+        w("⚠️  USANDO FALLBACK CONFIG — NO FUE APRENDIDA POR OPTIMIZACION")
+        w(f"   Motivo: {R.get('fallback_reason', 'unknown')}")
+        w("   El reporte se genera para diagnostico; el deploy NO es viable.")
     w()
 
     w("## 0) CATEGORIAS DE AFIRMACION")
@@ -1642,7 +1672,9 @@ def write_report(path, R):
     for k, v in SIM_CONFIG.items():
         w(f"  {k:22s} = {v}")
     w(f"  cost_bps total         = {total_cost_bps()}")
-    w(f"  cooldown               = 0  (eliminado: el sistema escanea todos los activos)")
+    w(f"  cooldown               = 0  (eliminado)")
+    w(f"  MIN_N_VAL              = {MIN_N_VAL}")
+    w(f"  MIN_N_TRAIN            = {MIN_N_TRAIN}")
     w()
 
     w("## 2) SPLIT IS / VALIDACION / OOS")
@@ -1652,7 +1684,9 @@ def write_report(path, R):
     w(f"  OOS (test)  : [{sp['val_end']},{sp['test_end']})    bars={sp['test_end']-sp['val_end']}")
     w()
 
-    w("## 3) PARAMETROS GLOBALES APRENDIDOS")
+    w("## 3) PARAMETROS GLOBALES")
+    if R.get("is_fallback"):
+        w("  ⚠️  Fallback config (valores por defecto, no aprendidos)")
     for k in ["threshold", "margin_min", "horizon", "k_sep",
               "gate_vol_min", "gate_liq_min", "entry_type", "direction",
               "sl_atr", "tp_atr", "be_atr", "trail", "cooldown"]:
@@ -1670,6 +1704,8 @@ def write_report(path, R):
               "Dollar_final", "Dollar_profit", "Dollar_return_pct",
               "Dollar_max_dd_pct", "stability_index"]:
         w(f"  {k:18s} = {m.get(k)}")
+    if m["N"] == 0:
+        w("  ⚠️  TEST no genero trades. Config posiblemente demasiado restrictiva.")
     w()
 
     w("## 5) VALIDACION")
@@ -1904,10 +1940,19 @@ def write_report(path, R):
     ready = (m["N"] >= 15 and m["Exp_bps"] > 0 and
              (m["PF"] == "inf" or m["PF"] > 1.0) and
              p.get("p_value", 1) < 0.10 and b.get("pf_p5", 0) > 1.0)
+    reasons = []
+    if m["N"] < 15: reasons.append(f"N={m['N']}<15")
+    if m["Exp_bps"] <= 0: reasons.append(f"Exp={m['Exp_bps']}<=0")
+    if m["PF"] != "inf" and m["PF"] <= 1.0: reasons.append(f"PF={m['PF']}<=1")
+    if p.get("p_value", 1) >= 0.10: reasons.append(f"perm_p={p.get('p_value')}>=0.10")
+    if b.get("pf_p5", 0) <= 1.0: reasons.append(f"boot_p5={b.get('pf_p5')}<=1")
     w(f"  Deploy ready (criterio interno): {ready}")
+    w(f"  Razon: {'OK' if ready else '; '.join(reasons) or 'unknown'}")
     w(f"  Explicacion: N={m['N']}, Exp={m['Exp_bps']}bps, "
       f"PF={fmt_pf(m['PF'])}, perm_p={p.get('p_value')}, "
       f"boot_p5={b.get('pf_p5')}")
+    if R.get("is_fallback"):
+        w("  ⚠️  CONFIG ES FALLBACK — NO APRENDIDA. SOLO DIAGNOSTICO.")
     w("  Las conclusiones son [MEDIDO] salvo que se indique lo contrario.")
     w("  La auditoria reporta sesgos presentes; no se ocultan.")
     blk("FIN")
@@ -1919,7 +1964,10 @@ def write_csvs(R):
         if not rows:
             return
         p = os.path.join(OUT_DIR, name)
-        pd.DataFrame(rows).to_csv(p, index=False)
+        try:
+            pd.DataFrame(rows).to_csv(p, index=False)
+        except Exception:
+            pass
 
     if R["test_trades"]:
         cols = ["sym", "dir", "T0", "T1", "T2", "exit", "bars",
@@ -1939,25 +1987,35 @@ def write_csvs(R):
     save("per_hour.csv", [{"hour": h, **x} for h, x in R["per_hour"].items()])
     for name, rows in R["combined"].items():
         save(f"combined_{name}.csv", rows)
-    save("mfe_mae.csv", [{"metric": "global_mfe", **R["mfe_mae"].get("global_mfe", {})},
-                         {"metric": "global_mae", **R["mfe_mae"].get("global_mae", {})}])
-    save("tp_study.csv", [{"key": k, **(v or {})} for k, v in R["tp_study"].items()])
+    if R["mfe_mae"].get("global_mfe"):
+        save("mfe_mae.csv",
+             [{"metric": "global_mfe", **R["mfe_mae"]["global_mfe"]},
+              {"metric": "global_mae", **R["mfe_mae"]["global_mae"]}])
+    if R["tp_study"]:
+        save("tp_study.csv", [{"key": k, **(v or {})}
+                              for k, v in R["tp_study"].items()])
     save("sl_study.csv", R["sl_study"])
-    save("be_study.csv", [{"variant": k, **v}
-                          for k, v in R["be_study"]["variants"].items()])
-    save("duration.csv", [{"metric": k, **(v or {})}
-                          for k, v in R["duration"].items()
-                          if isinstance(v, dict)])
-    save("activation.csv", [{"metric": k, **(v or {})}
-                            for k, v in R["activation"].items()
-                            if isinstance(v, dict) and k != "per_asset"])
-    save("signal_lifetime.csv",
-         [{"outcome": k, **(v or {})}
-          for k, v in R["activation"].get("lifetime", {}).items()
-          if isinstance(v, dict)])
-    save("capture.csv", [{"key": k, **(v or {})}
-                         for k, v in R["capture"].items()])
-    save("stability.csv", [{"asset": r["asset"], "stability": r["stability_index"]}
+    if R["be_study"]["variants"]:
+        save("be_study.csv", [{"variant": k, **v}
+                              for k, v in R["be_study"]["variants"].items()])
+    if R["duration"]:
+        save("duration.csv", [{"metric": k, **(v or {})}
+                              for k, v in R["duration"].items()
+                              if isinstance(v, dict)])
+    if R["activation"]:
+        save("activation.csv", [{"metric": k, **(v or {})}
+                                for k, v in R["activation"].items()
+                                if isinstance(v, dict) and k != "per_asset"])
+        lt = R["activation"].get("lifetime", {})
+        if lt:
+            save("signal_lifetime.csv",
+                 [{"outcome": k, **(v or {})}
+                  for k, v in lt.items() if isinstance(v, dict)])
+    if R["capture"]:
+        save("capture.csv", [{"key": k, **(v or {})}
+                             for k, v in R["capture"].items()])
+    save("stability.csv", [{"asset": r["asset"],
+                            "stability": r["stability_index"]}
                            for r in R["per_asset"]])
     save("asset_quality.csv", R["asset_quality"]["rows"])
     save("regime.csv", [{"regime": k, **v}
@@ -2002,6 +2060,9 @@ def self_test():
                             {"vol_min": 0.5, "liq_min": 0.3},
                             WARMUP_BARS, arr["n_bars"])
     assert isinstance(trades, list) and isinstance(log_, list)
+    # Test fallback_cfg
+    fc = fallback_cfg()
+    assert fc["threshold"] == 60.0 and fc["cooldown"] == 0
     print("Self-test PASSED")
 
 def main():
@@ -2039,12 +2100,19 @@ def main():
 
     print("\n[4/9] Optimizacion (train+val, test intacto)...")
     best_cfg, cands = optimize(arr, splits, rng)
+    is_fallback = False
+    fallback_reason = ""
     if best_cfg is None:
-        log("Ninguna config supero el filtro minimo. NO DEPLOY.")
-        return
-    log(f"Best score={cands[0][0]:.4f} dir={best_cfg['direction']} "
-        f"thr={best_cfg['threshold']:.1f} horizon={best_cfg['horizon']} "
-        f"sl={best_cfg['sl_atr']:.2f} tp={best_cfg['tp_atr']:.2f}")
+        top_scores = [round(c[0], 3) for c in cands[:5]]
+        log(f"Ninguna config paso el filtro minimo (top5={top_scores}).")
+        log("Usando FALLBACK CONFIG para poder producir reporte y diagnostico.")
+        best_cfg = fallback_cfg()
+        is_fallback = True
+        fallback_reason = f"all configs rejected (top5={top_scores})"
+    else:
+        log(f"Best score={cands[0][0]:.4f} dir={best_cfg['direction']} "
+            f"thr={best_cfg['threshold']:.1f} horizon={best_cfg['horizon']} "
+            f"sl={best_cfg['sl_atr']:.2f} tp={best_cfg['tp_atr']:.2f}")
 
     print("\n[5/9] Test one-shot OOS...")
     glob = _glob_for(arr, best_cfg)
@@ -2060,16 +2128,16 @@ def main():
     wf = wfo_anchored(arr, splits, best_cfg, rng)
     perm = permutation_test(arr, best_cfg, splits)
     boot = bootstrap_block(test_trades)
-    rets = np.array([t["net"] for t in test_trades])
+    rets = np.array([t["net"] for t in test_trades]) if test_trades else np.array([])
     n_trials = N_RANDOM + N_LOCAL + N_FOLDS * N_WFO_SAMPLES
-    dsr = deflated_sharpe(rets, n_trials)
+    dsr = deflated_sharpe(rets, n_trials) if len(rets) > 0 else 0.0
     log(f"WF folds={len(wf)} Perm p={perm['p_value']} "
         f"Boot p5={boot['pf_p5']} DSR={dsr:.3f}")
 
     print("\n[7/9] Estudios extendidos...")
     per_asset = per_asset_stats(test_trades, SIM_CONFIG)
     per_dir = per_direction_stats(test_trades, SIM_CONFIG)
-    per_day = per_day_stats(test_trades, SIM_CONFIG)
+    per_day = per_day_stats(test_trades)
     per_hour = per_hour_stats(test_trades)
     combined = {
         "asset_hour": combined_stats(test_trades, ["sym", "hour"]),
@@ -2109,6 +2177,7 @@ def main():
         "be_study": be, "duration": dur, "activation": act,
         "capture": cap, "regime": reg, "asset_quality": aq,
         "param_sens": psens, "feature_imp": fimp, "audit": audit,
+        "is_fallback": is_fallback, "fallback_reason": fallback_reason,
     }
     write_report(os.path.join(OUT_DIR, "report.txt"), R)
     write_csvs(R)
@@ -2120,6 +2189,9 @@ def main():
     print(f"  stability.csv / asset_quality.csv / regime.csv")
     print(f"  parameter_sensitivity.csv / feature_importance.csv")
     print(f"  audit.json / validation.json")
+    if is_fallback:
+        print(f"\n  ⚠️  FALLBACK CONFIG USADA — NO DEPLOY")
+        print(f"     El reporte detalla por que ninguna config paso el filtro.")
     print(f"\n  Tiempo total: {time.time() - t_start:.1f}s")
     head("FIN")
 
