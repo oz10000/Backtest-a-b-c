@@ -1,0 +1,53 @@
+name: D.A.P.S. Backtester v10
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 'Días de datos'
+        required: true
+        default: '7'
+        type: choice
+        options: ['7', '30', '90']
+  push:
+    branches: [main]
+    paths: ['backtester_v10.py']
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install deps
+        run: pip install --quiet pandas numpy requests
+
+      - name: Run backtester
+        env:
+          AQRE_DAYS: ${{ github.event.inputs.days || '7' }}
+        run: python backtester_v10.py --days $AQRE_DAYS
+
+      - name: Verify artifacts
+        if: always()
+        run: |
+          ls -la *.zip *.json *.csv 2>/dev/null || echo "⚠️ Sin artefactos"
+          test -f daps_v10_report.zip || (echo "❌ FALTA ZIP" && exit 1)
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daps_report_${{ github.event.inputs.days || '7' }}d
+          path: |
+            daps_v10_report.zip
+            per_asset_config.json
+            metrics_table.csv
+            funnel_audit.csv
+            no_trades_diagnosis.csv
+          if-no-files-found: error
