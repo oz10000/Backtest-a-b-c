@@ -1,95 +1,53 @@
-name: Backtester Inteligente Omega — D.A.P.S. v7.2
+name: D.A.P.S. Backtester v10
 
 on:
   workflow_dispatch:
     inputs:
-      symbols:
-        description: "Símbolos (coma)"
-        default: "BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC"
       days:
-        description: "Días de velas 1m (default 90 = 3 meses)"
-        default: "90"
-      quick:
-        description: "QUICK mode [0/1]"
-        default: "0"
+        description: 'Días de datos'
+        required: true
+        default: '7'
+        type: choice
+        options: ['7', '30', '90']
   push:
     branches: [main]
-    paths:
-      - "backtester_inteligente.py"
-      - ".github/workflows/aqre_b5.yml"
+    paths: ['backtester_v10.py']
 
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 360    # 6h max — grid search 90d puede tardar
-    env:
-      AQRE_SYMBOLS:  ${{ github.event.inputs.symbols || 'BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC' }}
-      AQRE_DAYS:     ${{ github.event.inputs.days    || '90' }}
-      AQRE_QUICK:    ${{ github.event.inputs.quick   || '0' }}
-      AQRE_FORCE_DL: "0"
-
+    timeout-minutes: 30
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Python 3.11
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-          cache: pip
+          python-version: '3.11'
 
       - name: Install deps
-        run: |
-          python -m pip install --upgrade pip
-          pip install numpy pandas requests
+        run: pip install --quiet pandas numpy requests
 
-      - name: Compute cache key
-        id: cachekey
-        run: |
-          SYMS_SAFE=$(echo "$AQRE_SYMBOLS" | tr ',' '-')
-          SAFE_KEY="bi-candles-${SYMS_SAFE}-d${AQRE_DAYS}"
-          SAFE_KEY="${SAFE_KEY:0:120}"
-          echo "key=${SAFE_KEY}" >> $GITHUB_OUTPUT
+      - name: Run backtester
+        env:
+          AQRE_DAYS: ${{ github.event.inputs.days || '7' }}
+        run: python backtester_v10.py --days $AQRE_DAYS
 
-      - name: Cache velas
-        uses: actions/cache@v4
-        with:
-          path: cache
-          key: ${{ steps.cachekey.outputs.key }}-${{ github.run_id }}
-          restore-keys: |
-            ${{ steps.cachekey.outputs.key }}-
-            bi-candles-
-
-      - name: Self-test
-        run: python backtester_inteligente.py --test
-
-      - name: Run Backtester (90 días + grid search)
-        run: python backtester_inteligente.py --days ${{ env.AQRE_DAYS }}
-
-      - name: List output files BEFORE upload
+      - name: Verify artifacts
         if: always()
         run: |
-          echo "=== PWD ==="
-          pwd
-          echo "=== Files in root ==="
-          ls -la *.zip *.json *.csv *.txt 2>&1 || true
-          echo "=== Contents of ZIP ==="
-          unzip -l daps_v7_report.zip 2>&1 || true
+          ls -la *.zip *.json *.csv 2>/dev/null || echo "⚠️ Sin artefactos"
+          test -f daps_v10_report.zip || (echo "❌ FALTA ZIP" && exit 1)
 
-      - name: Upload ZIP artifact
+      - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: daps-v7-report-${{ github.run_number }}
-          path: daps_v7_report.zip
-          retention-days: 90
-          if-no-files-found: error    # falla si no lo encuentra → visible en el log
-
-      - name: Upload JSON (backup, por si ZIP falla)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: daps-v7-json-${{ github.run_number }}
-          path: report_full.json
-          retention-days: 90
-          if-no-files-found: warn
+          name: daps_report_${{ github.event.inputs.days || '7' }}d
+          path: |
+            daps_v10_report.zip
+            per_asset_config.json
+            metrics_table.csv
+            funnel_audit.csv
+            no_trades_diagnosis.csv
+          if-no-files-found: error
